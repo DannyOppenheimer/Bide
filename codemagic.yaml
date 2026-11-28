@@ -33,11 +33,22 @@ workflows:
           app-store-connect fetch-signing-files "app.trybide.bide.BideWidgets" --type IOS_APP_STORE --create --certificate-key=@file:/tmp/cert_key.pem
           keychain add-certificates
           xcode-project use-profiles
+      - name: Set build number
+        script: |
+          APP_ID=$(app-store-connect apps list \
+            --bundle-id-identifier "app.trybide.bide" --strict-match-identifier --json | jq -r '.[0].id')
+          LATEST=$(app-store-connect get-latest-build-number "$APP_ID" 2>/dev/null || echo 0)
+          [[ "$LATEST" =~ ^[0-9]+$ ]] || LATEST=0
+          NEW_BUILD=$((LATEST + 1))
+          echo "Latest build on App Store Connect: $LATEST -> using $NEW_BUILD"
+          echo "NEW_BUILD=$NEW_BUILD" >> "$CM_ENV"
       - name: Build Signed IPA
         script: |
+          # Command-line build setting overrides every target (app + extensions must match)
           xcode-project build-ipa \
             --project "$XCODE_PROJECT" \
-            --scheme "$XCODE_SCHEME"
+            --scheme "$XCODE_SCHEME" \
+            --archive-xcargs "CURRENT_PROJECT_VERSION=$NEW_BUILD"
     artifacts:
       - build/ios/ipa/*.ipa
       - /tmp/xcodebuild_logs/*.log
