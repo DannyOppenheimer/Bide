@@ -42,7 +42,7 @@ final class BideAuthProviderTests: XCTestCase {
 
     private var configuration: SupabaseConfiguration {
         guard let configuration = SupabaseConfiguration(
-            projectURL: "https://uglncucsqhqtvzkconpq.supabase.co",
+            projectURL: "https://bide-api.trybide.app",
             anonKey: "publishable-key"
         ) else {
             preconditionFailure("test configuration should be valid")

@@ -6,8 +6,8 @@ import BideKit
 /// must never be added to the app or repository.
 struct BideBackend {
 
-    static let projectURL = "https://uglncucsqhqtvzkconpq.supabase.co"
-    static let publishableKey = "sb_publishable_WZZX2ZYV5iy0PCM0aY0cvA_M05uccNX"
+    static let projectURL = "https://bide-api.trybide.app"
+    static let publishableKey = "sb_publishable_chI0lvqoF4--6NzZAt_tcE_CNw4M5nj"
 
     let auth: BideAuthProvider
     let api: any BideAPI
