@@ -119,13 +119,29 @@ the `anon`/`authenticated` roles.
 It applies every migration in order, then exercises the policies as three real
 users: a creator, someone who joins, and an outsider who holds no invite.
 
-## Applying to a real project
+## Production: self-hosted Supabase
+
+Production is self-hosted Supabase on the home server, served at
+`https://bide-api.trybide.app`. It lives in `/home/danny/selfhost/bide/` on the
+server: the upstream `supabase/docker` files plus `docker-compose.bide.yml`,
+which holds everything Bide-specific (trimmed services, Apple sign-in, the
+settings from `config.toml`). Secrets are in that directory's `.env` and never
+enter this repo.
+
+Only Postgres, auth (GoTrue), PostgREST and the Envoy gateway run, matching
+what the app uses: realtime, storage, edge functions and the pooler are off.
+The gateway listens on `127.0.0.1:8000`; Caddy terminates TLS and forwards only
+`/auth/v1/*` and `/rest/v1/*`, so the dashboard and admin routes are not
+reachable from the internet. Start Studio locally when needed with
+`docker compose --profile studio up -d studio meta`.
+
+Apply a new migration by piping it into the database container, from the server:
 
 ```sh
-brew install supabase/tap/supabase
-supabase link --project-ref <ref>
-supabase db push
+docker exec -i bide-db psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
+  < supabase/migrations/<file>.sql
 ```
 
-The client reads the project URL and anon key from `SupabaseConfiguration` — see
+The client reads the project URL and publishable key from `BideBackend`
+(`Bide/App/BideBackend.swift`), passed into `SupabaseConfiguration` — see
 `BideKit/Sources/BideKit/APIClient/`.

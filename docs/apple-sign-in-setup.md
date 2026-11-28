@@ -56,41 +56,42 @@ setting.
 ## 2. Supabase — enable Apple as a provider
 
 **This is the step that is easy to skip and impossible to guess from the app.**
-Until the toggle is on, every sign-in fails with a 400 no matter how correct
+Until Apple is enabled, every sign-in fails with a 400 no matter how correct
 everything else is.
 
-Dashboard → your project → **Authentication** → **Sign In / Providers** →
-**Apple** → toggle on.
+The backend is self-hosted Supabase on the home server, so there is no
+dashboard toggle: auth is configured by environment variables on the `auth`
+service, in `/home/danny/selfhost/bide/docker-compose.bide.yml` on the server.
 
-Two fields matter, and only one of them is required for Bide:
-
-| Field | What to put | Where it comes from |
+| Setting | Value | Where it comes from |
 | --- | --- | --- |
-| **Client IDs** (required) | `app.trybide.bide` | The app's bundle identifier — the `PRODUCT_BUNDLE_IDENTIFIER` in `project.yml`. This is the `aud` claim in the token, and Supabase rejects tokens whose audience isn't on this list. Comma-separate if you ever add more. |
-| **Secret Key (for OAuth)** | leave empty | Only used by the web redirect flow. Bide never touches it. |
+| `GOTRUE_EXTERNAL_APPLE_ENABLED` | `"true"` | Turns the provider on. |
+| `GOTRUE_EXTERNAL_APPLE_CLIENT_ID` | `app.trybide.bide` (via `APPLE_CLIENT_ID` in `.env`) | The app's bundle identifier — the `PRODUCT_BUNDLE_IDENTIFIER` in `project.yml`. This is the `aud` claim in the token, and Supabase rejects tokens whose audience isn't on this list. Comma-separate if you ever add more. |
+| `GOTRUE_EXTERNAL_APPLE_SECRET` | leave unset | Only used by the web redirect flow. Bide never touches it. |
 
-Click **Save**. That's the whole server-side setup.
+After changing either, apply it with `docker compose up -d auth` in that
+directory. That's the whole server-side setup.
 
 ### Check it took, without building anything
 
-The project publishes which providers are on. No auth needed beyond the
+The server publishes which providers are on. No auth needed beyond the
 publishable key that already ships in `BideBackend`:
 
 ```sh
-curl -s -H "apikey: sb_publishable_WZZX2ZYV5iy0PCM0aY0cvA_M05uccNX" \
-  https://uglncucsqhqtvzkconpq.supabase.co/auth/v1/settings | python3 -m json.tool
+curl -s -H "apikey: sb_publishable_chI0lvqoF4--6NzZAt_tcE_CNw4M5nj" \
+  https://bide-api.trybide.app/auth/v1/settings | python3 -m json.tool
 ```
 
-`external.apple` must be `true`. If it reads `false`, the toggle above did not
-save, and no amount of work on the device will change the outcome — the app
+`external.apple` must be `true`. If it reads `false`, the setting above did not
+take, and no amount of work on the device will change the outcome — the app
 gets a 400 on every attempt. `external.anonymous_users` must be `true` as well;
 "Use without signing in" is that flag.
 
 ### While you're there
 
-**Authentication → Sign In / Providers → Anonymous sign-ins** must stay on —
-"Use without signing in" depends on it. If it's off, that path fails with a
-422 and the message "Anonymous sign-ins are disabled".
+Anonymous sign-ins (`ENABLE_ANONYMOUS_USERS=true` in the server's `.env`) must
+stay on — "Use without signing in" depends on it. If it's off, that path fails
+with a 422 and the message "Anonymous sign-ins are disabled".
 
 ## 2a. The scope that isn't optional
 
