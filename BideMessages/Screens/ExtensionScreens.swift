@@ -43,9 +43,35 @@ struct ExtensionRootView: View {
             case .occupied(let occupying):
                 OccupiedConversationScreen(
                     occupying: occupying,
+                    change: model.unanswered(occupying.bideID).map { invite in
+                        { model.beginChange(invite) }
+                    },
                     openApp: { model.onNeedsApp?() },
                     end: { model.endOccupyingBide(occupying) }
                 )
+
+            case .change(let invite):
+                expandable("Change this Bide") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        BidePlanForm(
+                            draft: $model.changeDraft,
+                            style: .change,
+                            search: model.search,
+                            isBusy: model.isWorking,
+                            cancel: { model.cancelChange() }
+                        ) {
+                            model.sendChange(invite)
+                        }
+
+                        Text("Nobody has answered yet. The Bide in this chat is replaced with the new plan.")
+                            .font(BideFont.caption)
+                            .foregroundStyle(BideColor.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+            case .othersAnswer(let tile):
+                OthersAnswerScreen(tile: tile) { model.onNeedsApp?() }
 
             case .respond(let tile):
                 expandable("Answer this Bide") {
@@ -58,7 +84,13 @@ struct ExtensionRootView: View {
                 }
 
             case .status(let tile, let role):
-                StatusScreen(tile: tile, role: role)
+                StatusScreen(
+                    tile: tile,
+                    role: role,
+                    change: model.changeable(tile, role: role).map { invite in
+                        { model.beginChange(invite) }
+                    }
+                )
             }
         }
         .padding(BideMetrics.gutter)
@@ -118,6 +150,8 @@ struct SignInRequiredScreen: View {
 struct OccupiedConversationScreen: View {
 
     let occupying: SentInvite
+    /// Changes the invitation in place; `nil` once someone has accepted it.
+    let change: (() -> Void)?
     let openApp: () -> Void
     let end: () -> Void
 
@@ -135,13 +169,25 @@ struct OccupiedConversationScreen: View {
                 .font(BideFont.caption)
                 .foregroundStyle(BideColor.secondaryText)
 
-            Text("Change where or when in the app, or end it here to send a new one. Ending removes everyone who joined or is tracking it.")
-                .font(BideFont.body)
-                .foregroundStyle(BideColor.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
+            if let change {
+                // Nothing exists on the server until someone accepts, so the
+                // only copy of the plan is the tile, which is replaced here.
+                Text("Nobody has answered yet, so you can still change where or when, or end it to send a new one.")
+                    .font(BideFont.body)
+                    .foregroundStyle(BideColor.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
 
-            Button("Edit it in Bide", action: openApp)
-                .buttonStyle(.bidePrimary)
+                Button("Change it", action: change)
+                    .buttonStyle(.bidePrimary)
+            } else {
+                Text("Change where or when in the app, or end it here to send a new one. Ending removes everyone who joined or is tracking it.")
+                    .font(BideFont.body)
+                    .foregroundStyle(BideColor.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button("Edit it in Bide", action: openApp)
+                    .buttonStyle(.bidePrimary)
+            }
 
             Button("End it and start a new one", action: end)
                 .buttonStyle(.bideSecondary)
@@ -229,11 +275,54 @@ struct TrackScreen: View {
     private var who: String { tile.senderName ?? BideFormat.anonymousName }
 }
 
+/// Another participant's answer, shown to the person who sent the invitation.
+struct OthersAnswerScreen: View {
+
+    let tile: BideTileMessage
+    let openApp: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(headline)
+                .font(BideFont.cardTitle)
+                .foregroundStyle(BideColor.primaryText)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(detail)
+                .font(BideFont.body)
+                .foregroundStyle(BideColor.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if tile.answer != .declined {
+                Button("Open Bide", action: openApp)
+                    .buttonStyle(.bidePrimary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var who: String { tile.senderName ?? BideFormat.anonymousName }
+
+    private var headline: String {
+        tile.answer == .declined
+            ? "\(who) can't make it"
+            : "\(who) is going to \(tile.invite.destinationName)"
+    }
+
+    private var detail: String {
+        tile.answer == .declined
+            ? BideFormat.schedule(tile.invite.scheduledFor)
+            : "Their ETA is in your Bides."
+    }
+}
+
 /// Status for the local user's tile or an invitation already answered.
 struct StatusScreen: View {
 
     let tile: BideTileMessage
     let role: ParticipantRole
+    /// Changes the local user's own invitation while nobody has answered it.
+    var change: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -243,6 +332,12 @@ struct StatusScreen: View {
             Text(detail)
                 .font(BideFont.body)
                 .foregroundStyle(BideColor.secondaryText)
+
+            if let change {
+                Button("Change it", action: change)
+                    .buttonStyle(.bideSecondary)
+                    .padding(.top, 8)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -286,7 +381,12 @@ struct TranscriptView: View {
     let tile: BideTileMessage
     let senderName: String?
     let role: ParticipantRole
+    /// This device's answer to this exact version of the invitation.
     let localAnswer: LocalAnswer?
+    /// Whether the invitation was sent from this device.
+    let isSentFromHere: Bool
+    /// Opens the tile in the expanded extension.
+    let open: () -> Void
 
     var body: some View {
         // Redraw only at departure and schedule boundaries so transcript text expires correctly.
@@ -299,11 +399,23 @@ struct TranscriptView: View {
                 leaveAt: localAnswer?.leaveAt ?? tile.leaveAt,
                 mode: localAnswer?.mode,
                 isTrackingInvite: tile.isTrackingInvite,
+                // A reply from someone else describes them, unless this
+                // device has answered too.
+                answerIsMine: localAnswer != nil || role != .recipient,
+                canAnswer: !isSentFromHere,
                 now: context.date
             )
         }
         .padding(.horizontal, 2)
         .preferredColorScheme(.dark)
+        // A live layout delivers taps to this view rather than to Messages, so
+        // nothing opens the tile unless the view asks for it.
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard !tile.invite.hasEnded() else { return }
+            open()
+        }
+        .accessibilityAddTraits(.isButton)
     }
 
     /// Explicit redraw dates beginning with now, followed by future departure

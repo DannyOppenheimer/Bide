@@ -8,12 +8,30 @@ public struct LocalAnswer: Codable, Equatable, Sendable {
     /// Departure time calculated when the participant accepted.
     public let leaveAt: Date?
     public let answeredAt: Date
+    /// The version of the invitation this answer was given to. A sender may
+    /// change an invitation before it is answered, which keeps its ID but
+    /// replaces the tile; `nil` for answers recorded before this was stored.
+    public let invite: BideInvite?
 
-    public init(status: ParticipantStatus, mode: TravelMode, leaveAt: Date? = nil, answeredAt: Date = Date()) {
+    public init(
+        status: ParticipantStatus,
+        mode: TravelMode,
+        leaveAt: Date? = nil,
+        answeredAt: Date = Date(),
+        invite: BideInvite? = nil
+    ) {
         self.status = status
         self.mode = mode
         self.leaveAt = leaveAt
         self.answeredAt = answeredAt
+        self.invite = invite
+    }
+
+    /// Whether this answer was given to `invite`, rather than to an earlier
+    /// version the sender has since changed. Answers without a recorded
+    /// invitation predate changes and apply to every version.
+    public func applies(to invite: BideInvite) -> Bool {
+        self.invite.map { $0 == invite } ?? true
     }
 }
 
@@ -32,6 +50,11 @@ public struct LocalBideStore: @unchecked Sendable {
     public func answer(for bideID: UUID) -> LocalAnswer? {
         guard let data = defaults.data(forKey: key(bideID)) else { return nil }
         return try? JSONDecoder().decode(LocalAnswer.self, from: data)
+    }
+
+    /// The answer this device gave to this exact version of an invitation.
+    public func answer(to invite: BideInvite) -> LocalAnswer? {
+        answer(for: invite.bideID).flatMap { $0.applies(to: invite) ? $0 : nil }
     }
 
     public func record(_ answer: LocalAnswer, for bideID: UUID) {

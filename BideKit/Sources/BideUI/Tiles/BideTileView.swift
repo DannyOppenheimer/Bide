@@ -105,6 +105,11 @@ extension BideTileView {
     /// Builds a transcript tile entirely from URL and local state, without server access.
     /// - Parameter mode: Local travel mode, shown beside a countdown when available.
     /// - Parameter isTrackingInvite: Whether the tile offers journey tracking instead of attendance.
+    /// - Parameter answerIsMine: Whether `answer` is the local user's own. When
+    ///   `false`, it is the reply of the message's sender (`senderName`), and
+    ///   the tile describes that person instead of saying "you".
+    /// - Parameter canAnswer: Whether the local user may still answer, which
+    ///   is not the case for the person who sent the invitation.
     public static func transcript(
         invite: BideInvite,
         senderName: String?,
@@ -113,6 +118,8 @@ extension BideTileView {
         leaveAt: Date? = nil,
         mode: TravelMode? = nil,
         isTrackingInvite: Bool = false,
+        answerIsMine: Bool = true,
+        canAnswer: Bool = true,
         now: Date = Date()
     ) -> BideTileView {
         // Collapse expired invitations regardless of their previous state.
@@ -131,6 +138,17 @@ extension BideTileView {
                 role: role,
                 answer: answer,
                 schedule: schedule
+            )
+        }
+
+        // Another participant's reply, seen by everyone else in the thread.
+        if !answerIsMine, let answer, answer != .invited {
+            return reply(
+                answer,
+                invite: invite,
+                senderName: senderName,
+                schedule: schedule,
+                canAnswer: canAnswer
             )
         }
 
@@ -173,6 +191,35 @@ extension BideTileView {
                     subtitle: "\(schedule) • Waiting for replies"
                 )
             }
+        }
+    }
+
+    /// Builds a tile describing another participant's answer.
+    private static func reply(
+        _ answer: ParticipantStatus,
+        invite: BideInvite,
+        senderName: String?,
+        schedule: String,
+        canAnswer: Bool
+    ) -> BideTileView {
+        let who = senderName ?? BideFormat.anonymousName
+        // In a group thread a reply replaces the invitation, so it is where
+        // everyone else still answers from.
+        let prompt = canAnswer ? " • Tap to answer" : ""
+
+        switch answer {
+        case .declined:
+            return BideTileView(
+                title: "\(who) can't make it",
+                subtitle: "\(invite.destinationName)\(prompt)"
+            )
+        case .watching:
+            return BideTileView(title: "\(who) is tracking this Bide", subtitle: schedule)
+        case .accepted, .arrived, .invited:
+            return BideTileView(
+                title: "\(who) is going to \(invite.destinationName)",
+                subtitle: "\(schedule)\(prompt)"
+            )
         }
     }
 
@@ -227,6 +274,14 @@ extension BideTileView {
             leaveAt: Date().addingTimeInterval(300)
         )
         BideTileView.transcript(invite: invite, senderName: "John", role: .recipient, answer: .declined)
+        BideTileView.transcript(
+            invite: invite,
+            senderName: "Sam",
+            role: .recipient,
+            answer: .accepted,
+            answerIsMine: false,
+            canAnswer: false
+        )
     }
     .padding()
     .frame(maxWidth: .infinity, maxHeight: .infinity)

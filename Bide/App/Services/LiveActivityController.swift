@@ -15,12 +15,39 @@ final class LiveActivityController {
     /// Content freshness limit, longer than the slowest normal ETA refresh cadence.
     private static let contentLifetime: TimeInterval = 15 * 60
 
+    /// Activities outlive the process. Adopts the ones an earlier launch started,
+    /// so they are updated and ended rather than duplicated and left stale.
+    init() {
+        for activity in Activity<BideActivityAttributes>.activities {
+            switch activity.activityState {
+            case .active, .stale:
+                let bideID = activity.attributes.bideID
+                if activities[bideID] == nil {
+                    activities[bideID] = activity
+                } else {
+                    // A duplicate left by an earlier launch.
+                    Task { await activity.end(nil, dismissalPolicy: .immediate) }
+                }
+            default:
+                // Already ended; the system dismisses it on its own schedule.
+                continue
+            }
+        }
+    }
+
     /// - Parameter me: Local user identifier used to label their row as "You".
     func start(state: BideState, plan: BidePlan, me: UUID? = nil, now: Date = Date()) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        guard activities[state.bideID] == nil else {
-            update(state: state, plan: plan, me: me, now: now)
-            return
+        if let existing = activities[state.bideID] {
+            let attributes = existing.attributes
+            if attributes.destinationName == state.destinationName,
+               attributes.scheduledFor == state.scheduledFor {
+                update(state: state, plan: plan, me: me, now: now)
+                return
+            }
+            // Attributes are immutable. One adopted from before an edit made
+            // while the app was not running has to be replaced.
+            end(bideID: state.bideID)
         }
 
         // Do not start activities before the configured lead time.
@@ -70,6 +97,14 @@ final class LiveActivityController {
     func end(bideID: UUID) {
         guard let activity = activities.removeValue(forKey: bideID) else { return }
         Task { await activity.end(nil, dismissalPolicy: .immediate) }
+    }
+
+    /// Ends every activity except those for `keep`, including ones adopted
+    /// from an earlier launch for bides that have since gone.
+    func endAll(except keep: Set<UUID>) {
+        for bideID in Set(activities.keys).subtracting(keep) {
+            end(bideID: bideID)
+        }
     }
 
     private func content(

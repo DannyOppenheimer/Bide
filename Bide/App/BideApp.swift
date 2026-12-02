@@ -61,6 +61,10 @@ struct RootView: View {
 
             await auth.restore()
         }
+        // Every way out of an account (sign-out, back to sign-in) ends here.
+        .onChange(of: auth.session?.userID) { _, userID in
+            if userID == nil { store.stop() }
+        }
         .onOpenURL { url in
             receive(url)
         }

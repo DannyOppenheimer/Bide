@@ -88,13 +88,22 @@ final class BideStore {
         }
     }
 
+    /// Stops all work for the signed-in user. Without a user, nothing may keep
+    /// polling: a request made with no stored identity signs in a new
+    /// anonymous account.
     func stop() {
         refreshTask?.cancel()
         refreshTask = nil
         eta.stopTracking()
+        endActivities(except: [])
+        userID = nil
+        bides = []
         trackedBideID = nil
         trackedBideIDs = []
         trackedPlan = nil
+        baseline = [:]
+        readings = [:]
+        departures = [:]
     }
 
     // MARK: - Reading
@@ -165,6 +174,40 @@ final class BideStore {
                 self.merge(state)
                 self.reconcileTracking()
             }
+        }
+    }
+
+    /// What became of a bide created without asking the user.
+    enum QuietCreation {
+        case created
+        /// Not created because it overlaps a bide the user already has.
+        case clashes
+        /// Not created; worth trying again later.
+        case failed
+    }
+
+    /// Creates a solo bide without prompting, for calendar events. One that
+    /// would overlap an existing bide is skipped: an automatic bide must never
+    /// remove one the user made.
+    ///
+    /// `invite` should carry an ID derived from its source, so a retry after a
+    /// lost response finds the bide instead of making a second one.
+    func createQuietly(_ invite: BideInvite, mode: TravelMode) async -> QuietCreation {
+        guard userID != nil else { return .failed }
+        if bides.contains(where: { $0.bideID == invite.bideID }) { return .created }
+        guard await clashes(with: invite, mode: mode).isEmpty else { return .clashes }
+
+        do {
+            let state = try await api.createBide(invite, mode: mode, isSolo: true)
+            try? await nameMyselfIfNeeded()
+            merge(state)
+            reconcileTracking()
+            return .created
+        } catch APIError.conflict {
+            // Created by an earlier attempt whose response was lost.
+            return .created
+        } catch {
+            return .failed
         }
     }
 
@@ -436,11 +479,25 @@ final class BideStore {
 
         for staged in pending.all() {
             do {
-                let state = try await api.joinBide(
+                var state = try await api.joinBide(
                     bideID: staged.invite.bideID,
                     mode: staged.mode,
                     status: .accepted
                 )
+                // The recipient may have accepted the tile before the sender
+                // changed it. The bide was created from what they accepted,
+                // so bring it up to the sender's latest version.
+                if staged.isRevised, !state.matches(staged.invite) {
+                    do {
+                        state = try await api.updateBide(
+                            bideID: state.bideID,
+                            destination: staged.invite.destination,
+                            scheduledFor: staged.invite.scheduledFor
+                        )
+                    } catch APIError.notPermitted {
+                        // Refused by policy; retrying would only fail again.
+                    }
+                }
                 pending.remove(staged.id)
                 merge(state)
                 reconcileTracking()
@@ -463,7 +520,9 @@ final class BideStore {
     private func warnIfClashing(with state: BideState) {
         guard let userID, let proposed = state.travelWindow(for: userID) else { return }
 
-        let existing = bides
+        // Only journeys the user is making occupy their time; a trip they
+        // follow or declined does not.
+        let existing = travellingBides()
             .filter { $0.bideID != state.bideID }
             .compactMap { other -> ScheduleConflict.Candidate? in
                 guard let window = other.travelWindow(for: userID) else { return nil }
@@ -496,28 +555,9 @@ final class BideStore {
         mode: TravelMode,
         proceed: @escaping () async -> Void
     ) async {
-        guard let userID else { return await proceed() }
+        guard userID != nil else { return await proceed() }
 
-        // Calculate the proposed travel window with an on-device estimate.
-        let travelTime = try? await eta.estimate(to: invite.destination, mode: mode).travelTime
-        let arrival = invite.scheduledFor ?? Date().addingTimeInterval(travelTime ?? 0)
-        let proposed = TravelWindow(arriveAt: arrival, travelTime: travelTime ?? 0)
-
-        let existing = bides.compactMap { state -> ScheduleConflict.Candidate? in
-            guard let window = state.travelWindow(for: userID) else { return nil }
-            return ScheduleConflict.Candidate(
-                id: state.bideID,
-                destination: state.destination,
-                window: window
-            )
-        }
-
-        let clashes = ScheduleConflict.conflicts(
-            with: proposed,
-            goingTo: invite.destination,
-            proposedID: invite.bideID,
-            among: existing
-        )
+        let clashes = await clashes(with: invite, mode: mode)
 
         guard let message = ScheduleConflict.warning(for: clashes) else {
             return await proceed()
@@ -530,6 +570,34 @@ final class BideStore {
             }
             await proceed()
         }
+    }
+
+    /// Existing bides whose travel windows a proposed commitment overlaps.
+    private func clashes(with invite: BideInvite, mode: TravelMode) async -> [ScheduleConflict.Candidate] {
+        guard let userID else { return [] }
+
+        // Calculate the proposed travel window with an on-device estimate.
+        let travelTime = try? await eta.estimate(to: invite.destination, mode: mode).travelTime
+        let arrival = invite.scheduledFor ?? Date().addingTimeInterval(travelTime ?? 0)
+        let proposed = TravelWindow(arriveAt: arrival, travelTime: travelTime ?? 0)
+
+        // Only journeys the user is making occupy their time; a trip they
+        // follow or declined does not.
+        let existing = travellingBides().compactMap { state -> ScheduleConflict.Candidate? in
+            guard let window = state.travelWindow(for: userID) else { return nil }
+            return ScheduleConflict.Candidate(
+                id: state.bideID,
+                destination: state.destination,
+                window: window
+            )
+        }
+
+        return ScheduleConflict.conflicts(
+            with: proposed,
+            goingTo: invite.destination,
+            proposedID: invite.bideID,
+            among: existing
+        )
     }
 
     // MARK: - Tracking
@@ -642,11 +710,10 @@ final class BideStore {
         }
     }
 
-    /// Ends Live Activities for tracked bides that are no longer in the group.
+    /// Ends Live Activities for bides that are no longer in the group, including
+    /// any a previous launch left running.
     private func endActivities(except keep: Set<UUID>) {
-        for stale in trackedBideIDs.subtracting(keep) {
-            activities.end(bideID: stale)
-        }
+        activities.endAll(except: keep)
     }
 
     /// Publishes one arrival reading to every bide sharing the active route.
@@ -662,12 +729,21 @@ final class BideStore {
         for bideID in bideIDs {
             readings[bideID] = reading
 
-            let baselineETA = baseline[bideID] ?? reading.arrival
-            baseline[bideID] = baselineETA
-
             // Record departure once and preserve that timestamp across later readings.
             if reading.hasDeparted, departures[bideID] == nil {
                 departures[bideID] = reading.anchoredAt
+            }
+
+            // Before departure the projected arrival is "now + travel time" and
+            // moves with the clock, so it is no baseline: fixing it then would
+            // grade an on-time departure hours later as late. Delays are measured
+            // from the estimate in hand when the traveller sets off.
+            let baselineETA: Date
+            if departures[bideID] != nil {
+                baselineETA = baseline[bideID] ?? reading.arrival
+                baseline[bideID] = baselineETA
+            } else {
+                baselineETA = reading.arrival
             }
 
             let mode = userID
@@ -694,12 +770,16 @@ final class BideStore {
         await refresh()
     }
 
-    /// Restores recorded departure times so relaunch does not reset a journey.
+    /// Restores recorded departure times and their baselines so relaunch does
+    /// not reset a journey or the delay measured against it.
     private func adoptRecordedDepartures() {
         guard let userID else { return }
         for state in bides {
-            guard let leftAt = state.participant(userID)?.leftAt else { continue }
+            guard let mine = state.participant(userID), let leftAt = mine.leftAt else { continue }
             if departures[state.bideID] == nil { departures[state.bideID] = leftAt }
+            if baseline[state.bideID] == nil, let recorded = mine.baselineETA {
+                baseline[state.bideID] = recorded
+            }
         }
     }
 

@@ -173,6 +173,21 @@ extension BideState {
         )
     }
 
+    /// Whether the shared plan is the one `invite` describes. Coordinates and
+    /// times are compared with tolerance because both pass through the server.
+    public func matches(_ invite: BideInvite) -> Bool {
+        let sameTime: Bool
+        switch (scheduledFor, invite.scheduledFor) {
+        case (nil, nil): sameTime = true
+        case let (lhs?, rhs?): sameTime = abs(lhs.timeIntervalSince(rhs)) < 1
+        default: sameTime = false
+        }
+        return sameTime
+            && destinationName == invite.destinationName
+            && abs(lat - invite.lat) < 1e-6
+            && abs(lng - invite.lng) < 1e-6
+    }
+
     public func participant(_ userID: UUID) -> Participant? {
         participants.first { $0.userID == userID }
     }

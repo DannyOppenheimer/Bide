@@ -37,6 +37,15 @@ public struct BidePlanForm: View {
             chipEmphasis: .subtle
         )
 
+        /// Style for changing a sent invitation before anyone has answered it.
+        public static let change = Style(
+            prompt: "Where are we going?",
+            actionTitle: "Send update",
+            timeLabel: "Meetup time",
+            showsArrivalStyle: true,
+            chipEmphasis: .subtle
+        )
+
         /// Style for creating a solo bide in the app.
         public static let solo = Style(
             prompt: "Where are you going?",

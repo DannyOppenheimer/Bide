@@ -12,11 +12,9 @@ struct SettingsView: View {
 
     @State private var profile = BideProfileStore()
     @State private var displayName = ""
-    @State private var autoCreateFromCalendar = UserDefaults.standard.bool(forKey: SettingsView.calendarKey)
+    @State private var autoCreateFromCalendar = CalendarScanner.isEnabled
     @State private var calendarMessage: String?
     @State private var scanner = CalendarScanner()
-
-    static let calendarKey = "bide.calendar.autoCreate"
 
     var body: some View {
         NavigationStack {
@@ -85,7 +83,11 @@ struct SettingsView: View {
             }
             .tint(BideColor.delay(.onSchedule))
             .onChange(of: autoCreateFromCalendar) { _, isOn in
-                guard isOn else { return }
+                // Saved at once: the sheet can be swiped away without Done.
+                guard isOn else {
+                    CalendarScanner.isEnabled = false
+                    return
+                }
                 Task { await enableCalendar() }
             }
 
@@ -118,19 +120,14 @@ struct SettingsView: View {
     private func enableCalendar() async {
         guard await scanner.requestAccess() else {
             autoCreateFromCalendar = false
+            CalendarScanner.isEnabled = false
             calendarMessage = "Calendar access is off. Turn it on in iOS Settings to use this."
             return
         }
+        CalendarScanner.isEnabled = true
         calendarMessage = nil
-        await createFromCalendar()
-    }
-
-    /// Converts currently eligible calendar events immediately after opt-in.
-    private func createFromCalendar() async {
-        for (eventID, draft) in await scanner.upcomingDrafts() {
-            await store.create(draft, isSolo: true)
-            scanner.markConverted(eventID)
-        }
+        // Convert what is already there; the Home screen picks up later events.
+        await scanner.sync(into: store)
     }
 
     /// Prefills a blank field from local storage or account metadata without
@@ -143,7 +140,6 @@ struct SettingsView: View {
     private func save() {
         let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.displayName = trimmed
-        UserDefaults.standard.set(autoCreateFromCalendar, forKey: Self.calendarKey)
 
         Task {
             await store.updateDisplayName(trimmed)

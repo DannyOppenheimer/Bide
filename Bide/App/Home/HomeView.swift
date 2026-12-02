@@ -26,6 +26,8 @@ struct HomeView: View {
     @State private var openSwipeRow: AnyHashable?
     /// Bide currently presented in the share sheet.
     @State private var sharing: BideState?
+    /// Turns opted-in calendar events into solo bides.
+    @State private var calendar = CalendarScanner()
 
     /// Shared clock for all visible countdowns.
     @State private var now = Date()
@@ -62,7 +64,15 @@ struct HomeView: View {
         // Foreground activation refreshes data that polling could not fetch in the background.
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }
-            Task { await store.refresh() }
+            Task {
+                await store.refresh()
+                // Pick up calendar events added since the last visit.
+                await calendar.sync(into: store)
+            }
+        }
+        // Launch, and each sign-in, once the store knows who the user is.
+        .task(id: store.userID) {
+            await calendar.sync(into: store)
         }
         .onReceive(tick) { now = $0 }
         .sheet(isPresented: $showingSettings) {

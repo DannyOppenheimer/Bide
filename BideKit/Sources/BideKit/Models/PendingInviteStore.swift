@@ -7,14 +7,22 @@ public struct PendingInvite: Codable, Equatable, Sendable, Identifiable {
     /// The sender's selected travel mode.
     public let mode: TravelMode
     public let stagedAt: Date
+    /// When the sender last changed the invitation after first sending it.
+    /// A recipient may have accepted an earlier version, so once the bide
+    /// exists the container app brings it up to date with this one.
+    public let revisedAt: Date?
 
     public var id: UUID { invite.bideID }
 
-    public init(invite: BideInvite, mode: TravelMode, stagedAt: Date = Date()) {
+    public init(invite: BideInvite, mode: TravelMode, stagedAt: Date = Date(), revisedAt: Date? = nil) {
         self.invite = invite
         self.mode = mode
         self.stagedAt = stagedAt
+        self.revisedAt = revisedAt
     }
+
+    /// Whether the sender changed this invitation after sending it.
+    public var isRevised: Bool { revisedAt != nil }
 
     /// Time after a scheduled arrival during which the invite remains valid.
     public static let grace: TimeInterval = 60 * 60
@@ -51,6 +59,12 @@ public struct PendingInviteStore: @unchecked Sendable {
     }
 
     public var isEmpty: Bool { decode().isEmpty }
+
+    /// The unanswered invitation with this ID, or `nil` once the container app
+    /// has claimed it (someone accepted) or it has expired.
+    public func invite(_ bideID: UUID, now: Date = Date()) -> PendingInvite? {
+        all(now: now).first { $0.id == bideID }
+    }
 
     /// Adds or replaces an invitation with the same bide identifier.
     public func add(_ pending: PendingInvite) {
