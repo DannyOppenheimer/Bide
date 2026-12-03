@@ -114,7 +114,7 @@ final class LiveActivityController {
         now: Date
     ) -> BideActivityAttributes.ContentState {
         BideActivityAttributes.ContentState(
-            headline: BidePlanner.headline(for: plan, state: state, now: now),
+            headline: BidePlanner.headline(for: plan, state: state, me: me, now: now),
             participants: state.roster
                 .map { ActivityParticipant(participant: $0, me: me, now: now) },
             // Stop showing a departure countdown after travel begins.

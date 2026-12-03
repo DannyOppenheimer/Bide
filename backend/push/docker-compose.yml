@@ -1,0 +1,31 @@
+# Sends APNs pushes for changes in a bide; see docs/push-notifications.md.
+#
+#   cd backend/push && docker compose up -d --build
+#
+# .env beside this file sets BIDE_PUSH_DATABASE_URL and, once the APNs key
+# exists, APNS_TEAM_ID, APNS_KEY_ID and APNS_KEY_FILE (a path on this host).
+# Without the key it runs dry, logging what it would send.
+
+name: bide-push
+
+services:
+  worker:
+    build: .
+    container_name: bide-push
+    restart: unless-stopped
+    environment:
+      BIDE_PUSH_DATABASE_URL: ${BIDE_PUSH_DATABASE_URL:?set BIDE_PUSH_DATABASE_URL in .env}
+      APNS_TEAM_ID: ${APNS_TEAM_ID:-}
+      APNS_KEY_ID: ${APNS_KEY_ID:-}
+      APNS_KEY_PATH: /run/secrets/apns.p8
+      APNS_TOPIC: app.trybide.bide
+    volumes:
+      - ${APNS_KEY_FILE:-/dev/null}:/run/secrets/apns.p8:ro
+    # Reaches the database by its container name on Supabase's network.
+    networks: [bide]
+    read_only: true
+
+networks:
+  bide:
+    name: bide_default
+    external: true

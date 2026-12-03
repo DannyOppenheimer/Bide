@@ -1,0 +1,32 @@
+# The diagnostics receiver. Caddy routes bide-api.trybide.app/diag/* here;
+# see docs/diagnostics.md.
+#
+#   cd backend/diagnostics && docker compose up -d
+#
+# Reads BIDE_DIAG_TOKEN (and optionally BIDE_DIAG_DATA, UID, GID) from .env
+# beside this file.
+
+name: bide-diagnostics
+
+services:
+  receiver:
+    image: python:3.13-alpine
+    container_name: bide-diagnostics
+    restart: unless-stopped
+    command: ["python", "-u", "/srv/receiver.py"]
+    # Files belong to the host user, so bide-logs can read them and prune them.
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      BIDE_DIAG_TOKEN: ${BIDE_DIAG_TOKEN:?set BIDE_DIAG_TOKEN in .env}
+      BIDE_DIAG_DIR: /data
+      BIDE_DIAG_PORT: "8790"
+    ports:
+      - "127.0.0.1:8790:8790"
+    volumes:
+      - ./receiver.py:/srv/receiver.py:ro
+      - ${BIDE_DIAG_DATA:-~/bide-diagnostics}:/data
+    read_only: true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/diag/v1/health')"]
+      interval: 60s
+      timeout: 5s

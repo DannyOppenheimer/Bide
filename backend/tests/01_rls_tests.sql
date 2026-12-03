@@ -467,6 +467,53 @@ begin
 end
 $$;
 
+-- Push device registration
+set session role postgres;
+
+do $$
+declare
+  v_rejected boolean := false;
+  v_denied boolean := false;
+  v_token text := 'ab12' || repeat('0', 60);
+begin
+  perform pg_temp.become('11111111-1111-1111-1111-111111111111');
+  perform public.register_device(v_token, 'sandbox');
+  perform pg_temp.check('a device registers to the caller',
+    exists (select 1 from public.devices
+             where apns_token = v_token
+               and user_id = '11111111-1111-1111-1111-111111111111'
+               and apns_environment = 'sandbox'));
+
+  -- Someone else signs in on the same phone.
+  perform pg_temp.become('22222222-2222-2222-2222-222222222222');
+  perform public.register_device(v_token, 'production');
+  perform pg_temp.check('a token moves to whoever signs in on the phone',
+    (select user_id from public.devices where apns_token = v_token)
+      = '22222222-2222-2222-2222-222222222222');
+  perform pg_temp.check('a token is registered once',
+    (select count(*) from public.devices where apns_token = v_token) = 1);
+
+  begin
+    perform public.register_device(v_token, 'staging');
+  exception when invalid_parameter_value then
+    v_rejected := true;
+  end;
+  perform pg_temp.check('an unknown APNs environment is refused', v_rejected);
+
+  perform set_config('request.jwt.claims', null, false);
+  set role anon;
+  begin
+    perform public.register_device(v_token, 'production');
+  exception when insufficient_privilege then
+    v_denied := true;
+  end;
+  perform pg_temp.check('anon cannot register a device', v_denied);
+
+  set session role postgres;
+  delete from public.devices where apns_token = v_token;
+end
+$$;
+
 -- Account deletion (last because it removes shared fixtures)
 set session role postgres;
 

@@ -5,8 +5,11 @@ import BideKit
 import BideUI
 
 /// Hosts SwiftUI screens and integrates them with Messages conversations and layouts.
-/// The extension stages and renders tiles but delegates identity, server writes,
-/// background work, and continuous ETA tracking to the container app.
+///
+/// The extension stages, sends and renders tiles, and makes the server writes
+/// a tap asks for (creating, answering, changing and leaving a bide) with the
+/// app's shared session; see ``ExtensionServer``. Identity, background work
+/// and continuous ETA tracking stay in the container app.
 final class MessagesViewController: MSMessagesAppViewController {
 
     private let profile = BideProfileStore()
@@ -17,6 +20,12 @@ final class MessagesViewController: MSMessagesAppViewController {
     private let pending = PendingInviteStore()
     /// The Messages session each sent invitation lives in.
     private let sessions = MessageSessionStore()
+    /// Tiles in the input field, recorded as sent only once Messages sends them.
+    private let staged = StagedInviteStore()
+    /// Sessions of tiles staged by this instance, so a second Send replaces
+    /// the tile in the input field rather than adding another.
+    private var stagedSessions: [UUID: MSSession] = [:]
+    private let server = ExtensionServer()
 
     /// The message this instance is about when Messages created it for a
     /// transcript tap and did not select that message. Reset on dismissal.
@@ -36,24 +45,89 @@ final class MessagesViewController: MSMessagesAppViewController {
         model.onNeedsRoom = { [weak self] in self?.requestPresentationStyle(.expanded) }
         model.onNeedsAccount = { [weak self] in self?.openApp() }
         model.onNeedsApp = { [weak self] in self?.openApp() }
+        model.onEnd = { [weak self] bideID in self?.ended(bideID) }
         return model
     }()
 
     private var host: UIHostingController<AnyView>?
+    /// The last view size logged, so layout passes log only real changes.
+    private var loggedSize: CGSize?
 
     // MARK: - Lifecycle
+
+    override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
+        // Before anything else, so a failure in setup is on record.
+        BideLog.configure(.messages)
+        super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
+        BideLog.info("lifecycle", "Controller created")
+    }
+
+    required init?(coder: NSCoder) {
+        BideLog.configure(.messages)
+        super.init(coder: coder)
+        BideLog.info("lifecycle", "Controller created", ["from": "coder"])
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor(BideColor.background)
+        BideLog.info("lifecycle", "viewDidLoad", ["style": presentationStyle.logName])
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        BideLog.info("lifecycle", "viewDidAppear", [
+            "style": presentationStyle.logName,
+            "size": view.bounds.size.logDescription,
+            "host_attached": String(host?.view.superview != nil),
+        ])
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let size = view.bounds.size
+        guard size != loggedSize else { return }
+        loggedSize = size
+        // Transcript bubbles lay out often and in numbers; only the drawer is worth storing.
+        if presentationStyle == .transcript {
+            BideLog.debug("layout", "View resized", ["size": size.logDescription])
+        } else {
+            BideLog.info("layout", "View resized", [
+                "size": size.logDescription,
+                "host_size": host?.view.frame.size.logDescription ?? "none",
+            ])
+        }
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        BideLog.notice("lifecycle", "Memory warning", ["style": presentationStyle.logName])
+        BideLog.flushSoon(after: 0)
     }
 
     override func willBecomeActive(with conversation: MSConversation) {
+        BideLog.info("lifecycle", "willBecomeActive", [
+            "style": presentationStyle.logName,
+            "has_selection": String(conversation.selectedMessage != nil),
+        ])
         super.willBecomeActive(with: conversation)
         render(for: conversation)
     }
 
+    override func didBecomeActive(with conversation: MSConversation) {
+        super.didBecomeActive(with: conversation)
+        BideLog.info("lifecycle", "didBecomeActive", ["style": presentationStyle.logName])
+        BideLog.flushSoon(after: 3)
+    }
+
+    override func willResignActive(with conversation: MSConversation) {
+        BideLog.info("lifecycle", "willResignActive", ["style": presentationStyle.logName])
+        super.willResignActive(with: conversation)
+    }
+
     override func didResignActive(with conversation: MSConversation) {
+        BideLog.info("lifecycle", "didResignActive", ["style": presentationStyle.logName])
+        BideLog.flushSoon(after: 0)
         super.didResignActive(with: conversation)
         // The next activation may be the app drawer, with no tile involved,
         // or another conversation, where a half-finished change has no place.
@@ -62,6 +136,7 @@ final class MessagesViewController: MSMessagesAppViewController {
     }
 
     override func didSelect(_ message: MSMessage, conversation: MSConversation) {
+        BideLog.info("messages", "didSelect", ["style": presentationStyle.logName])
         render(for: conversation)
         // Expand the drawer to fit the response forms.
         switch model.screen {
@@ -73,12 +148,46 @@ final class MessagesViewController: MSMessagesAppViewController {
     }
 
     override func didReceive(_ message: MSMessage, conversation: MSConversation) {
+        BideLog.info("messages", "didReceive", ["style": presentationStyle.logName])
         render(for: conversation)
+    }
+
+    /// The sender tapped the send arrow on a staged tile.
+    override func didStartSending(_ message: MSMessage, conversation: MSConversation) {
+        super.didStartSending(message, conversation: conversation)
+        BideLog.info("messages", "didStartSending")
+        guard let tile = message.url.flatMap(BideTileMessage.init(url:)) else { return }
+        confirmSent(tile.invite.bideID, session: message.session)
+    }
+
+    /// The sender removed a staged tile from the input field: nothing was sent,
+    /// so nothing is recorded.
+    override func didCancelSending(_ message: MSMessage, conversation: MSConversation) {
+        super.didCancelSending(message, conversation: conversation)
+        BideLog.info("messages", "didCancelSending")
+        guard let tile = message.url.flatMap(BideTileMessage.init(url:)) else { return }
+        if staged.take(tile.invite.bideID) != nil {
+            BideLog.info("action", "Staged tile removed unsent", ["bide": tile.invite.bideID.uuidString])
+        }
+        stagedSessions[tile.invite.bideID] = nil
+        if presentationStyle != .transcript { render(for: conversation) }
+    }
+
+    override func willTransition(to presentationStyle: MSMessagesAppPresentationStyle) {
+        BideLog.info("lifecycle", "willTransition", [
+            "from": self.presentationStyle.logName,
+            "to": presentationStyle.logName,
+        ])
+        super.willTransition(to: presentationStyle)
     }
 
     override func didTransition(to presentationStyle: MSMessagesAppPresentationStyle) {
         super.didTransition(to: presentationStyle)
-        guard let conversation = activeConversation else { return }
+        BideLog.info("lifecycle", "didTransition", ["to": presentationStyle.logName])
+        guard let conversation = activeConversation else {
+            BideLog.notice("lifecycle", "didTransition without an active conversation")
+            return
+        }
         render(for: conversation)
     }
 
@@ -86,7 +195,12 @@ final class MessagesViewController: MSMessagesAppViewController {
     override func contentSizeThatFits(_ size: CGSize) -> CGSize {
         guard presentationStyle == .transcript, let host else { return size }
         let fitted = host.sizeThatFits(in: CGSize(width: size.width, height: .greatestFiniteMagnitude))
-        return CGSize(width: size.width, height: min(fitted.height, size.height))
+        let result = CGSize(width: size.width, height: min(fitted.height, size.height))
+        BideLog.debug("layout", "contentSizeThatFits", [
+            "offered": size.logDescription,
+            "fitted": result.logDescription,
+        ])
+        return result
     }
 
     // MARK: - Rendering
@@ -101,7 +215,20 @@ final class MessagesViewController: MSMessagesAppViewController {
 
         if presentationStyle == .transcript {
             // Transcript rendering performs no network or location work.
-            guard let tile else { return }
+            guard let tile else {
+                BideLog.notice("render", "Transcript instance without a tile", [
+                    "has_message": String(message != nil),
+                ])
+                return
+            }
+            BideLog.debug("render", "Transcript tile", ["role": role.rawValue])
+            // The sender's own sent bubble confirms a send the drawer was not
+            // open for. A staged tile is drawn too, but is still pending.
+            if role == .sender,
+               let shown = conversation.selectedMessage, !shown.isPending,
+               staged.invite(tile.invite.bideID) != nil {
+                confirmSent(tile.invite.bideID, session: shown.session)
+            }
             present(
                 AnyView(
                     TranscriptView(
@@ -118,7 +245,17 @@ final class MessagesViewController: MSMessagesAppViewController {
         }
 
         model.conversationKey = conversation.bideConversationKey
+        model.staged = staged.invite(inConversation: conversation.bideConversationKey)
         model.present(tile: tile, role: role)
+        BideLog.info("render", "Drawer screen chosen", [
+            "style": presentationStyle.logName,
+            "screen": model.screen.logName,
+            "has_selection": String(conversation.selectedMessage != nil),
+            "has_handoff": String(conversation.selectedMessage == nil && message != nil),
+            "has_tile": String(tile != nil),
+            "tile_answer": tile?.answer?.rawValue ?? "none",
+            "role": role.rawValue,
+        ])
         present(
             AnyView(
                 ExtensionRootView(model: model, isExpanded: presentationStyle == .expanded)
@@ -146,6 +283,7 @@ final class MessagesViewController: MSMessagesAppViewController {
     /// creates a separate expanded instance; the message is handed over in
     /// case that instance starts without it selected.
     private func expand(from message: FocusedMessage?) {
+        BideLog.info("transcript", "Tile tapped; requesting expanded", ["has_message": String(message != nil)])
         if let message { TapHandoff.store(message) }
         requestPresentationStyle(.expanded)
     }
@@ -167,6 +305,10 @@ final class MessagesViewController: MSMessagesAppViewController {
             return
         }
 
+        BideLog.info("render", "Hosting controller created", [
+            "style": presentationStyle.logName,
+            "size": self.view.bounds.size.logDescription,
+        ])
         let host = UIHostingController(rootView: view)
         host.view.backgroundColor = .clear
         addChild(host)
@@ -184,13 +326,14 @@ final class MessagesViewController: MSMessagesAppViewController {
 
     // MARK: - Actions
 
-    /// Stages a new tile in Messages and records it for later app reconciliation.
-    /// The user sends it manually; conflict checks wait until someone accepts.
+    /// Places a new tile in the input field. Nothing is recorded until the
+    /// sender sends it (see ``confirmSent(_:session:)``), since they may
+    /// remove it instead.
     private func stage(_ draft: BidePlanDraft) {
-        guard
-            let conversation = activeConversation,
-            let invite = draft.invite()
-        else { return }
+        guard let conversation = activeConversation else {
+            BideLog.error("action", "Cannot stage invitation", ["has_conversation": "false"])
+            return
+        }
 
         // Enforce a durable identity at the point where a tile is staged.
         guard profile.isSignedInWithApple else {
@@ -198,38 +341,35 @@ final class MessagesViewController: MSMessagesAppViewController {
             return
         }
 
-        let tile = BideTileMessage(invite: invite, senderName: profile.displayName)
-        let session = MSSession()
+        // A second Send before the first is sent replaces it: same bide, same
+        // session, so Messages swaps the tile in the input field.
+        let key = conversation.bideConversationKey
+        let previous = staged.invite(inConversation: key).flatMap { $0.kind == .new ? $0 : nil }
+        guard let invite = draft.invite(id: previous?.invite.bideID ?? UUID()) else {
+            BideLog.error("action", "Cannot stage invitation", ["draft_complete": String(draft.isComplete)])
+            return
+        }
+        let session = stagedSessions[invite.bideID] ?? MSSession()
+        stagedSessions[invite.bideID] = session
 
-        // Sending an invitation does not yet commit the sender to a journey.
+        BideLog.info("action", "Staging invitation", [
+            "bide": invite.bideID.uuidString,
+            "replacing": String(previous != nil),
+        ])
+        let tile = BideTileMessage(invite: invite, senderName: profile.displayName)
         insert(tile, summary: "Meet at \(invite.destinationName)?", into: conversation, session: session) { [weak self] in
             self?.requestPresentationStyle(.compact)
         }
-        // Kept so a change before anyone answers replaces this bubble.
-        sessions.remember(session, for: invite.bideID)
-
-        // The container app claims this invitation after a recipient accepts.
-        pending.add(PendingInvite(invite: invite, mode: draft.mode))
-
-        // Occupy the conversation, so a second tile cannot be sent to the same
-        // people until this one is ended or expires.
-        sent.record(
-            SentInvite(
-                bideID: invite.bideID,
-                conversationKey: conversation.bideConversationKey,
-                destinationName: invite.destinationName,
-                scheduledFor: invite.scheduledFor
-            )
-        )
+        staged.save(StagedInvite(kind: .new, invite: invite, mode: draft.mode, conversationKey: key, stagedAt: Date()))
+        model.staged = staged.invite(inConversation: key)
     }
 
-    /// Replaces an unanswered invitation with a changed plan.
+    /// Stages a changed plan for an invitation nobody has answered yet.
     ///
-    /// Until someone accepts, the tile is the only copy of the plan, so the
-    /// change is a new tile with the same bide ID in the original bubble's
-    /// session, which Messages shows in place of the original. If someone
-    /// accepted the old version in the meantime, the container app brings the
-    /// bide up to date when it claims it (see `PendingInvite.revisedAt`).
+    /// The change is a new tile with the same bide ID in the original bubble's
+    /// session, which Messages shows in place of the original once sent. If
+    /// someone accepted the old version in the meantime, the bide is brought
+    /// up to date when the change is sent (see `PendingInvite.revisedAt`).
     private func change(_ original: PendingInvite, to draft: BidePlanDraft) {
         guard
             let conversation = activeConversation,
@@ -241,6 +381,7 @@ final class MessagesViewController: MSMessagesAppViewController {
             return
         }
 
+        BideLog.info("action", "Staging a change", ["bide": invite.bideID.uuidString])
         let tile = BideTileMessage(invite: invite, senderName: profile.displayName)
         let session = originalSession(for: original.id, in: conversation)
 
@@ -252,17 +393,64 @@ final class MessagesViewController: MSMessagesAppViewController {
         ) { [weak self] in
             self?.requestPresentationStyle(.compact)
         }
-        sessions.remember(session, for: invite.bideID)
+        staged.save(StagedInvite(
+            kind: .change,
+            invite: invite,
+            mode: draft.mode,
+            conversationKey: conversation.bideConversationKey,
+            stagedAt: Date()
+        ))
+    }
 
-        pending.add(PendingInvite(invite: invite, mode: draft.mode, revisedAt: Date()))
+    /// Records a tile Messages has sent: the conversation now holds the bide,
+    /// the app can claim it, and the bide is created, or changed, on the
+    /// server. Each send is confirmed once, by whichever signal comes first.
+    private func confirmSent(_ bideID: UUID, session: MSSession?) {
+        guard let entry = staged.take(bideID) else { return }
+        let invite = entry.invite
+        BideLog.info("action", entry.kind == .new ? "Invitation sent" : "Change sent", [
+            "bide": bideID.uuidString,
+            "style": presentationStyle.logName,
+        ])
+
+        // Kept so a change before anyone answers replaces this bubble.
+        if let session { sessions.remember(session, for: bideID) }
+        stagedSessions[bideID] = nil
+
+        // The app claims this if the server write below does not land.
+        pending.add(PendingInvite(
+            invite: invite,
+            mode: entry.mode,
+            revisedAt: entry.kind == .change ? Date() : nil
+        ))
+        // One Bide per conversation until this one is ended or expires.
         sent.record(
             SentInvite(
-                bideID: invite.bideID,
-                conversationKey: conversation.bideConversationKey,
+                bideID: bideID,
+                conversationKey: entry.conversationKey,
                 destinationName: invite.destinationName,
                 scheduledFor: invite.scheduledFor
             )
         )
+
+        let server = self.server
+        Task {
+            switch entry.kind {
+            case .new: await server.create(invite, mode: entry.mode)
+            case .change: await server.update(invite)
+            }
+        }
+
+        guard presentationStyle != .transcript, let conversation = activeConversation else { return }
+        if entry.kind == .new { model.draft = BidePlanDraft() }
+        render(for: conversation)
+    }
+
+    /// The sender ended the conversation's Bide from Messages. The app also
+    /// processes the revocation, so this only makes it take effect sooner.
+    private func ended(_ bideID: UUID) {
+        let server = self.server
+        Task { await server.leave(bideID) }
     }
 
     /// The session holding the invitation's bubble: the open message's when
@@ -279,7 +467,11 @@ final class MessagesViewController: MSMessagesAppViewController {
     }
 
     private func accept(_ tile: BideTileMessage, mode: TravelMode, leaveAt: Date?) {
-        guard let conversation = activeConversation else { return }
+        BideLog.info("action", "Accepting", ["bide": tile.invite.bideID.uuidString, "mode": mode.rawValue])
+        guard let conversation = activeConversation else {
+            BideLog.error("action", "Accept without an active conversation")
+            return
+        }
 
         let answered = BideTileMessage(
             invite: tile.invite,
@@ -287,17 +479,51 @@ final class MessagesViewController: MSMessagesAppViewController {
             leaveAt: leaveAt,
             senderName: profile.displayName
         )
-        insert(
+        // Sent at once, replacing the invitation's bubble for everyone.
+        send(
             answered,
             summary: "On the way to \(tile.invite.destinationName)",
             into: conversation,
             session: replySession(in: conversation)
         )
-        open(answered.appURL(), action: .accept, mode: mode)
+
+        // Joined here, before the app opens, so it opens on the bide with
+        // everyone already in it. The app joins again, harmlessly, and starts
+        // tracking. A slow network does not hold the app back for long.
+        let server = self.server
+        let invite = tile.invite
+        Task { [weak self] in
+            let joined = await Self.within(seconds: 5) {
+                await server.join(invite, mode: mode, status: .accepted, createIfMissing: true)
+            }
+            BideLog.info("action", "Joined before opening the app", [
+                "joined": String(joined ?? false),
+                "timed_out": String(joined == nil),
+            ])
+            self?.open(answered.appURL(), action: .accept, mode: mode)
+        }
+    }
+
+    /// The result of `work`, or `nil` if it takes longer than `seconds`.
+    private static func within<T: Sendable>(
+        seconds: Double,
+        _ work: @escaping @Sendable () async -> T
+    ) async -> T? {
+        await withTaskGroup(of: T?.self) { group in
+            group.addTask { await work() }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(seconds))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
     }
 
     /// Starts following a journey without inserting a watcher response into the thread.
     private func track(_ tile: BideTileMessage) {
+        BideLog.info("action", "Tracking", ["bide": tile.invite.bideID.uuidString])
         let watching = BideTileMessage(
             invite: tile.invite,
             answer: .watching,
@@ -311,19 +537,26 @@ final class MessagesViewController: MSMessagesAppViewController {
     /// Opens the container app for sign-in without attaching an invitation.
     private func openApp() {
         guard let url = URL(string: "\(BideInvite.appScheme)://") else { return }
-        extensionContext?.open(url)
+        BideLog.info("action", "Opening the app")
+        extensionContext?.open(url) { opened in
+            if !opened { BideLog.error("action", "Messages refused to open the app") }
+        }
     }
 
     private func decline(_ tile: BideTileMessage) {
-        guard let conversation = activeConversation else { return }
+        BideLog.info("action", "Declining", ["bide": tile.invite.bideID.uuidString])
+        guard let conversation = activeConversation else {
+            BideLog.error("action", "Decline without an active conversation")
+            return
+        }
 
         let answered = BideTileMessage(
             invite: tile.invite,
             answer: .declined,
             senderName: profile.displayName
         )
-        // Declining requires no container-app work.
-        insert(
+        // Sent at once, replacing the invitation's bubble for everyone.
+        send(
             answered,
             summary: "Can't make it to \(tile.invite.destinationName)",
             into: conversation,
@@ -331,12 +564,53 @@ final class MessagesViewController: MSMessagesAppViewController {
         ) { [weak self] in
             self?.requestPresentationStyle(.compact)
         }
+
+        // Recorded on the server too, so the sender's app can say so. There is
+        // nothing to decline if the sender's bide was never created.
+        let server = self.server
+        let invite = tile.invite
+        Task { await server.join(invite, mode: .walking, status: .declined, createIfMissing: false) }
     }
 
     // MARK: - Messages plumbing
 
-    /// Stages a message in `session`; a message in an existing session replaces
-    /// that session's bubble in the transcript.
+    private func makeMessage(for tile: BideTileMessage, summary: String, session: MSSession) -> MSMessage {
+        let message = MSMessage(session: session)
+        message.url = tile.webURL()
+        message.summaryText = summary
+        message.layout = layout(for: tile)
+        return message
+    }
+
+    /// Sends a message at once in `session`, replacing that session's bubble
+    /// for everyone. Messages allows this only straight after a tap in the
+    /// extension; if it refuses, the message is staged instead, so the answer
+    /// is not lost.
+    private func send(
+        _ tile: BideTileMessage,
+        summary: String,
+        into conversation: MSConversation,
+        session: MSSession,
+        then completion: (() -> Void)? = nil
+    ) {
+        let message = makeMessage(for: tile, summary: summary, session: session)
+        conversation.send(message) { error in
+            if let error {
+                let nsError = error as NSError
+                BideLog.error("messages", "Send refused; staging instead", [
+                    "domain": nsError.domain,
+                    "code": String(nsError.code),
+                ])
+                DispatchQueue.main.async { conversation.insert(message, completionHandler: nil) }
+            } else {
+                BideLog.info("messages", "Sent tile", ["answer": tile.answer?.rawValue ?? "none"])
+            }
+            DispatchQueue.main.async { completion?() }
+        }
+    }
+
+    /// Stages a message in `session` for the user to send; a message in an
+    /// existing session replaces that session's bubble in the transcript.
     private func insert(
         _ tile: BideTileMessage,
         summary: String,
@@ -344,14 +618,18 @@ final class MessagesViewController: MSMessagesAppViewController {
         session: MSSession,
         then completion: (() -> Void)? = nil
     ) {
-        let message = MSMessage(session: session)
-        message.url = tile.webURL()
-        message.summaryText = summary
-        message.layout = layout(for: tile)
+        let message = makeMessage(for: tile, summary: summary, session: session)
 
         conversation.insert(message) { error in
             if let error {
+                let nsError = error as NSError
+                BideLog.error("messages", "Insert failed", [
+                    "domain": nsError.domain,
+                    "code": String(nsError.code),
+                ])
                 assertionFailure("Failed to insert tile: \(error)")
+            } else {
+                BideLog.info("messages", "Inserted tile", ["answer": tile.answer?.rawValue ?? "none"])
             }
             DispatchQueue.main.async { completion?() }
         }
@@ -405,8 +683,12 @@ final class MessagesViewController: MSMessagesAppViewController {
         components.percentEncodedQueryItems = items
 
         guard let handOff = components.url else { return }
+        BideLog.info("action", "Handing off to the app", ["action": action.rawValue])
         extensionContext?.open(handOff) { [weak self] opened in
-            guard opened else { return }
+            guard opened else {
+                BideLog.error("action", "Messages refused the hand-off", ["action": action.rawValue])
+                return
+            }
             DispatchQueue.main.async { self?.requestPresentationStyle(.compact) }
         }
     }
@@ -537,4 +819,23 @@ extension MSConversation {
             .sorted()
             .joined(separator: "+")
     }
+}
+
+extension MSMessagesAppPresentationStyle {
+
+    /// Name for diagnostics.
+    var logName: String {
+        switch self {
+        case .compact: "compact"
+        case .expanded: "expanded"
+        case .transcript: "transcript"
+        @unknown default: "unknown-\(rawValue)"
+        }
+    }
+}
+
+extension CGSize {
+
+    /// "375x260", for diagnostics.
+    var logDescription: String { "\(Int(width.rounded()))x\(Int(height.rounded()))" }
 }

@@ -12,11 +12,32 @@ struct ExtensionRootView: View {
     var body: some View {
         // An aligned overlay keeps oversized compact content anchored to the top.
         Color.clear
-            .overlay(alignment: .topLeading) { screen }
+            .overlay(alignment: .topLeading) {
+                screen
+                    // Zero here, with a non-zero root, means the screen drew nothing.
+                    .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                        BideLog.info("ui", "Screen content laid out", [
+                            "size": size.logDescription,
+                            "screen": model.screen.logName,
+                        ])
+                    }
+            }
             .clipped()
             .bideBackground()
             .preferredColorScheme(.dark)
             .animation(.easeOut(duration: 0.2), value: model.screen)
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                BideLog.info("ui", "Root laid out", [
+                    "size": size.logDescription,
+                    "expanded": String(isExpanded),
+                ])
+            }
+            .onAppear {
+                BideLog.info("ui", "Root appeared", [
+                    "screen": model.screen.logName,
+                    "expanded": String(isExpanded),
+                ])
+            }
     }
 
     private var screen: some View {
@@ -26,6 +47,9 @@ struct ExtensionRootView: View {
 
             switch model.screen {
             case .compose:
+                if let staged = model.staged {
+                    StagedNote(destinationName: staged.invite.destinationName)
+                }
                 expandable("Set up a Bide") {
                     BidePlanForm(
                         draft: $model.draft,
@@ -123,6 +147,20 @@ struct ExtensionRootView: View {
     }
 }
 
+/// Says a Bide is waiting in the input field: it counts once it is sent,
+/// and sending again replaces it.
+struct StagedNote: View {
+
+    let destinationName: String
+
+    var body: some View {
+        Text("Your Bide to \(destinationName) is ready in the message field. Tap the send arrow to send it, or send a new one here to replace it.")
+            .font(BideFont.caption)
+            .foregroundStyle(BideColor.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// Prompts anonymous users to create a durable account before sending.
 struct SignInRequiredScreen: View {
 
@@ -216,10 +254,22 @@ struct RespondScreen: View {
                 Text(BideFormat.schedule(tile.invite.scheduledFor))
                     .font(BideFont.body)
                     .foregroundStyle(BideColor.primaryText)
-                Text(travelLine)
-                    .font(BideFont.body)
-                    .foregroundStyle(BideColor.primaryText)
+                if isEstimating {
+                    HStack(spacing: 10) {
+                        BideMarkLoader(dotDiameter: 4, color: BideColor.secondaryText)
+                        Text("Working out how long it takes")
+                            .font(BideFont.body)
+                            .foregroundStyle(BideColor.secondaryText)
+                    }
+                    .transition(.opacity)
+                } else {
+                    Text(travelLine)
+                        .font(BideFont.body)
+                        .foregroundStyle(BideColor.primaryText)
+                        .transition(.opacity)
+                }
             }
+            .animation(.easeOut(duration: 0.25), value: isEstimating)
 
             HStack(spacing: 12) {
                 Button("Accept") { model.accept(tile) }
@@ -231,15 +281,15 @@ struct RespondScreen: View {
         }
     }
 
-    /// Travel preview text with loading and unavailable fallbacks.
+    /// Whether the travel-time preview is still being computed.
+    private var isEstimating: Bool { model.preview == nil && !model.previewFailed }
+
+    /// Travel preview text, or the fallback when no estimate is available.
     private var travelLine: String {
         if let preview = model.preview {
             return "\(BideFormat.duration(preview.travelTime)) to \(tile.invite.destinationName) from this location"
         }
-        if model.previewFailed {
-            return "Heading to \(tile.invite.destinationName)"
-        }
-        return "Working out how long it takes…"
+        return "Heading to \(tile.invite.destinationName)"
     }
 }
 

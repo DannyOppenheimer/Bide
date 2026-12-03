@@ -158,7 +158,7 @@ final class BideStore {
         guard !state.isWatching(userID) else {
             return BidePlanner.watcherHeadline(for: state, now: now)
         }
-        return BidePlanner.headline(for: plan(for: state, now: now), state: state, now: now)
+        return BidePlanner.headline(for: plan(for: state, now: now), state: state, me: userID, now: now)
     }
 
     // MARK: - Writing
@@ -212,16 +212,20 @@ final class BideStore {
     }
 
     /// Accepts a tile handed off by the Messages extension.
+    ///
+    /// Joins first, so the bide is on screen, with everyone already in it, as
+    /// the app opens; the extension has usually joined already, and joining
+    /// again only updates the travel mode. A clash with another bide is raised
+    /// afterwards, and continuing leaves the other one, as when a sent
+    /// invitation is claimed.
     func accept(_ tile: BideTileMessage, mode: TravelMode) async {
-        await withConflictCheck(for: tile.invite, mode: mode) { [weak self] in
-            guard let self else { return }
-            await perform {
-                // Repeated acceptance safely updates the travel mode.
-                let state = try await self.join(tile.invite, mode: mode)
-                try await self.nameMyselfIfNeeded()
-                self.merge(state)
-                self.reconcileTracking()
-            }
+        BideLog.info("bides", "Accepting from Messages", ["bide": tile.invite.bideID.uuidString])
+        await perform {
+            let state = try await self.join(tile.invite, mode: mode)
+            self.merge(state)
+            self.reconcileTracking()
+            self.warnIfClashing(with: state)
+            try? await self.nameMyselfIfNeeded()
         }
     }
 
@@ -607,6 +611,10 @@ final class BideStore {
         guard let userID else { return [] }
         return bides
             .filter { $0.participant(userID)?.status.isTravelling == true }
+            // A shared bide exists as soon as it is sent, but until someone
+            // else is going there is nobody to time a departure against, so
+            // it is not tracked and has no Live Activity.
+            .filter { $0.isSolo || $0.travellers.count > 1 }
             .sorted { lhs, rhs in
                 (lhs.scheduledFor ?? lhs.createdAt) < (rhs.scheduledFor ?? rhs.createdAt)
             }

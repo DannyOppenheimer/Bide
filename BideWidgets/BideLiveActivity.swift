@@ -129,7 +129,8 @@ struct BideLiveActivity: Widget {
                 roster(avatarSize: 34)
             }
             .padding(.horizontal, BideMetrics.cardPadding)
-            .padding(.vertical, 10)
+            // The spacers give up this room, so the box stays exactly filled.
+            .padding(.vertical, 14)
             .frame(
                 maxWidth: .infinity,
                 maxHeight: BideMetrics.liveActivityMaxHeight

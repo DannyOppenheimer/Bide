@@ -25,7 +25,7 @@ enum DevBuildReset {
         guard defaults.string(forKey: fingerprintKey) != fingerprint else { return }
 
         // Do not create an anonymous identity solely to delete it.
-        guard KeychainTokenStore().loadRefreshToken() != nil else {
+        guard KeychainTokenStore.shared(adoptingUnsharedItem: true).loadRefreshToken() != nil else {
             defaults.set(fingerprint, forKey: fingerprintKey)
             return
         }

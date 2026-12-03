@@ -36,6 +36,8 @@ final class MessagesModel {
     var replyMode: TravelMode = .walking
     /// Opaque key for the open conversation, set by the view controller.
     @ObservationIgnored var conversationKey: String?
+    /// A tile waiting in this conversation's input field, not yet sent.
+    var staged: StagedInvite?
 
     /// Optional one-shot travel preview for the response screen.
     private(set) var preview: ETAReading?
@@ -66,6 +68,8 @@ final class MessagesModel {
     @ObservationIgnored var onNeedsAccount: (() -> Void)?
     /// Opens the container app to manage existing sessions.
     @ObservationIgnored var onNeedsApp: (() -> Void)?
+    /// Takes the sender out of a bide they ended here.
+    @ObservationIgnored var onEnd: ((UUID) -> Void)?
 
     init(
         eta: any ETAEngine,
@@ -193,6 +197,7 @@ final class MessagesModel {
     func endOccupyingBide(_ occupying: SentInvite) {
         sent.revoke(occupying.bideID)
         store.clear(occupying.bideID)
+        onEnd?(occupying.bideID)
         screen = composeScreen()
     }
 
@@ -303,5 +308,22 @@ final class MessagesModel {
         guard let travelTime = preview?.travelTime else { return nil }
         guard let scheduled = tile.invite.scheduledFor else { return Date() }
         return scheduled.addingTimeInterval(-travelTime)
+    }
+}
+
+extension MessagesModel.Screen {
+
+    /// Name for diagnostics, without the tile or plan it carries.
+    var logName: String {
+        switch self {
+        case .compose: "compose"
+        case .signInRequired: "signInRequired"
+        case .respond: "respond"
+        case .track: "track"
+        case .status: "status"
+        case .occupied: "occupied"
+        case .change: "change"
+        case .othersAnswer: "othersAnswer"
+        }
     }
 }

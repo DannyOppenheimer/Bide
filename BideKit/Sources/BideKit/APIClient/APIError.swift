@@ -85,3 +85,24 @@ struct PostgRESTError: Decodable, Equatable {
     let details: String?
     let hint: String?
 }
+
+extension APIError {
+
+    /// A description safe for diagnostics: the kind of failure and its code,
+    /// never a request URL or the server's message text.
+    public var logSummary: String {
+        switch self {
+        case .notAuthenticated: "notAuthenticated"
+        case .notPermitted: "notPermitted"
+        case .notFound: "notFound"
+        case .conflict: "conflict"
+        case .rateLimited: "rateLimited"
+        case .serverError(let status, _): "serverError \(status)"
+        case .transport(let error): "transport \(error.code.rawValue)"
+        case .invalidResponse: "invalidResponse"
+        case .decodingFailed: "decodingFailed"
+        case .encodingFailed: "encodingFailed"
+        case .invalidConfiguration: "invalidConfiguration"
+        }
+    }
+}

@@ -10,9 +10,23 @@ knows to leave later.
   project.yml.
 - The Messages extension CANNOT: run in background, register for
   push (no UIApplication.shared), use background location, or start
-  a Live Activity. It is a VIEW ONLY.
+  a Live Activity.
+- The extension MAY make the server writes a tap asks for (create on
+  send, accept, decline, change, leave) through `ExtensionServer`, in
+  the foreground only. It uses the session the app keeps in the App
+  Group keychain (`KeychainTokenStore.shared`) and never creates an
+  account. Both processes read the stored session before refreshing:
+  refresh tokens rotate, and refreshing from a stale copy revokes the
+  session.
+- A staged tile is not a sent one. Record nothing (occupancy, pending
+  invite, server bide) until `didStartSending`, or the sender's own
+  sent bubble, confirms it; see `StagedInviteStore`. Answers are sent
+  with `MSConversation.send` in the invitation's session.
 - All background work lives in the container app: CoreLocation,
   APNs registration, ActivityKit.
+- Pushes come from `backend/push`, which listens for the `bide_push`
+  notifications raised by database triggers. See
+  docs/push-notifications.md.
 - App and extension share state via App Group
   `group.app.trybide.bide`. Never assume shared memory.
 - ETAs computed on-device via MKDirections. The server receives an
@@ -44,6 +58,14 @@ walking), or every 60s inside the final 5 minutes.
   AASA, 302'd by `functions/meet.js`, and emitted by nothing.
 - Universal Links open these in the app — see docs/universal-links.md.
 - Deploy: `npx wrangler pages deploy web` from the repo root.
+
+## Diagnostics
+- `BideLog` (BideKit) logs from the app and the extensions to an on-device
+  queue that uploads to the home server; read it with
+  `backend/diagnostics/bide-logs`. Crashes and main-thread hangs are
+  recorded automatically. See docs/diagnostics.md.
+- Never log a location, a tile or invite URL, a place name, or message
+  text. The privacy commitment above covers diagnostics too.
 
 ## Build check
 xcodebuild -scheme Bide -destination 'generic/platform=iOS' build

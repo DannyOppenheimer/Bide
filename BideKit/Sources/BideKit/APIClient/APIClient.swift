@@ -53,6 +53,11 @@ public protocol BideAPI: Sendable {
 
     /// Deletes the authenticated account and all cascading data.
     func deleteMe() async throws(APIError)
+
+    /// Routes push notifications for this device to the caller, taking the
+    /// token over from any account that registered it before.
+    /// - Parameter environment: `production`, or `sandbox` for builds run from Xcode.
+    func registerDevice(apnsToken: String, environment: String) async throws(APIError)
 }
 
 extension BideAPI {
@@ -354,6 +359,24 @@ public struct SupabaseAPIClient: BideAPI {
             prefer: "return=minimal"
         )
 
+        _ = try await performExpectingSuccess(request)
+    }
+
+    public func registerDevice(apnsToken: String, environment: String) async throws(APIError) {
+        let session = try await requireSession()
+
+        // Security definer, so a token can move between accounts on one phone.
+        let body = try encode([
+            "p_apns_token": .string(apnsToken),
+            "p_environment": .string(environment),
+        ])
+        let request = try makeRequest(
+            method: "POST",
+            path: "/rest/v1/rpc/register_device",
+            session: session,
+            body: body,
+            prefer: "return=minimal"
+        )
         _ = try await performExpectingSuccess(request)
     }
 

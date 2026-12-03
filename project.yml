@@ -110,6 +110,8 @@ targets:
           Events are read on this device and nothing is uploaded.
         UIBackgroundModes:
           - location
+          # Pushes about other people's answers and departures refresh the app.
+          - remote-notification
         # Custom scheme used for extension-to-app invitation handoff.
         CFBundleURLTypes:
           - CFBundleURLName: app.trybide.bide

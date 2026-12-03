@@ -30,6 +30,7 @@ final class BidePlannerTests: XCTestCase {
     private func bide(
         scheduledFor: Date?,
         style: ArrivalStyle = .onTime,
+        solo: Bool = false,
         participants: [Participant]
     ) -> BideState {
         BideState(
@@ -39,6 +40,7 @@ final class BidePlannerTests: XCTestCase {
             lng: -77.007,
             scheduledFor: scheduledFor,
             arrivalStyle: style,
+            isSolo: solo,
             createdAt: now,
             createdBy: me,
             participants: participants
@@ -107,6 +109,7 @@ final class BidePlannerTests: XCTestCase {
     func testAnAnchoredETAIsNotDeparture() {
         let state = bide(
             scheduledFor: now.addingTimeInterval(60 * 60),
+            solo: true,
             participants: [participant(me, name: "Ada", minutesAway: 15)]
         )
 
@@ -119,6 +122,7 @@ final class BidePlannerTests: XCTestCase {
     func testAnAsapBideSaysLeaveNowUntilTheyActuallyGo() {
         let state = bide(
             scheduledFor: nil,
+            solo: true,
             participants: [participant(me, name: "Ada", minutesAway: 20)]
         )
 
@@ -250,6 +254,7 @@ final class BidePlannerTests: XCTestCase {
     func testHeadlineCountsDownToDeparture() {
         let state = bide(
             scheduledFor: now.addingTimeInterval(3600),
+            solo: true,
             participants: [participant(me, name: "Ada", minutesAway: 50)]
         )
         let plan = BidePlanner.plan(for: state, me: me, myTravelTime: 50 * 60, now: now)
@@ -282,5 +287,92 @@ final class BidePlannerTests: XCTestCase {
             BidePlanner.headline(for: plan, state: state, now: now),
             "Waiting for everyone to answer"
         )
+    }
+
+    // MARK: - Leaving from the same place
+
+    func testTogetherDoesNotHoldBackAJourneyWithinTheTolerance() {
+        // Two phones in one room: their routes differ by seconds.
+        let state = bide(
+            scheduledFor: nil,
+            style: .together,
+            participants: [
+                participant(me, name: "Ada", minutesAway: 20),
+                Participant(
+                    userID: them,
+                    displayName: "Sarah",
+                    mode: .driving,
+                    etaTimestamp: now.addingTimeInterval(20 * 60 + 40),
+                    travelTime: 20 * 60 + 40,
+                    leftAt: nil,
+                    status: .accepted,
+                    updatedAt: now
+                ),
+            ]
+        )
+
+        let plan = BidePlanner.plan(for: state, me: me, myTravelTime: 20 * 60, now: now)
+
+        XCTAssertFalse(plan.isHeldBack)
+        XCTAssertEqual(plan.departure, now, "both leave now, together")
+        XCTAssertEqual(BidePlanner.headline(for: plan, state: state, now: now), "Leave now")
+    }
+
+    func testTogetherStillHoldsBackAMeaningfullyShorterJourney() {
+        let state = bide(
+            scheduledFor: nil,
+            style: .together,
+            participants: [
+                participant(me, name: "Ada", minutesAway: 20),
+                participant(them, name: "Sarah", minutesAway: 25),
+            ]
+        )
+
+        let plan = BidePlanner.plan(for: state, me: me, myTravelTime: 20 * 60, now: now)
+
+        XCTAssertTrue(plan.isHeldBack)
+        XCTAssertEqual(plan.waitingOn?.userID, them)
+    }
+
+    func testHeadlineSaysWhenItIsWaitingOnAnEstimateRatherThanADeparture() {
+        let state = bide(
+            scheduledFor: now.addingTimeInterval(3600),
+            style: .together,
+            participants: [
+                participant(me, name: "Ada", minutesAway: 10),
+                participant(them, name: "Sarah", minutesAway: nil),
+            ]
+        )
+
+        let plan = BidePlanner.plan(for: state, me: me, myTravelTime: 10 * 60, now: now)
+
+        XCTAssertTrue(plan.isWaitingForEstimate)
+        XCTAssertEqual(BidePlanner.headline(for: plan, state: state, now: now), "Waiting for Sarah's ETA")
+    }
+
+    // MARK: - Before anyone answers
+
+    func testASentBideNobodyHasJoinedIsWaitingForReplies() {
+        let state = bide(scheduledFor: nil, participants: [participant(me, name: "Ada", minutesAway: 20)])
+        let plan = BidePlanner.plan(for: state, me: me, myTravelTime: 20 * 60, now: now)
+
+        XCTAssertEqual(BidePlanner.headline(for: plan, state: state, me: me, now: now), "Waiting for replies")
+        XCTAssertEqual(
+            BidePlanner.headline(for: plan, state: state, me: them, now: now),
+            "Waiting for everyone to join"
+        )
+    }
+
+    func testASentBideEveryoneDeclinedSaysSo() {
+        let state = bide(
+            scheduledFor: nil,
+            participants: [
+                participant(me, name: "Ada", minutesAway: 20),
+                participant(them, name: "Sarah", minutesAway: nil, status: .declined),
+            ]
+        )
+        let plan = BidePlanner.plan(for: state, me: me, myTravelTime: 20 * 60, now: now)
+
+        XCTAssertEqual(BidePlanner.headline(for: plan, state: state, me: me, now: now), "Nobody else can make it")
     }
 }

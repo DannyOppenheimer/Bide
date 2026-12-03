@@ -48,6 +48,10 @@ public final class PlaceSearchService: NSObject {
                 suggestions = []
                 completer.cancel()
             } else {
+                // A new search starts: centre it on the user before the first request.
+                if oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    focusOnUser()
+                }
                 completer.queryFragment = trimmed
             }
         }
@@ -57,17 +61,50 @@ public final class PlaceSearchService: NSObject {
     public private(set) var failed = false
 
     @ObservationIgnored private let completer = MKLocalSearchCompleter()
+    /// Reads the user's position to centre the search. Never asks for
+    /// permission: search works unbiased until the app has it.
+    @ObservationIgnored private let locator = CLLocationManager()
+    /// Set by an explicit ``focus(on:radius:)``, which the user's position must not override.
+    @ObservationIgnored private var pinnedFocus = false
+
+    /// How far around the user results are favoured.
+    private static let nearbyRadius: CLLocationDistance = 50_000
+    /// A cached fix older than this is refreshed rather than used.
+    private static let fixMaxAge: TimeInterval = 15 * 60
 
     public override init() {
         super.init()
         // Restrict results to entries that resolve to one destination.
         completer.resultTypes = [.pointOfInterest, .address]
         completer.delegate = self
+        locator.delegate = self
+        locator.desiredAccuracy = kCLLocationAccuracyKilometer
     }
 
-    /// Optionally biases results toward a coordinate.
+    /// Biases results toward a coordinate, in place of the user's position.
     public func focus(on coordinate: CLLocationCoordinate2D, radius: CLLocationDistance = 50_000) {
+        pinnedFocus = true
+        setRegion(around: coordinate, radius: radius)
+    }
+
+    private func setRegion(around coordinate: CLLocationCoordinate2D, radius: CLLocationDistance) {
         completer.region = MKCoordinateRegion(center: coordinate, latitudinalMeters: radius, longitudinalMeters: radius)
+    }
+
+    /// Without a region the completer falls back to a coarse network-derived
+    /// location, which can be a city away, so centre it on the user. The
+    /// position stays on the device: it only tunes the MapKit query.
+    private func focusOnUser() {
+        guard !pinnedFocus else { return }
+        switch locator.authorizationStatus {
+        case .authorizedWhenInUse, .authorizedAlways: break
+        default: return
+        }
+        if let fix = locator.location {
+            setRegion(around: fix.coordinate, radius: Self.nearbyRadius)
+            if Date().timeIntervalSince(fix.timestamp) < Self.fixMaxAge { return }
+        }
+        locator.requestLocation()
     }
 
     /// Resolves a suggestion to a destination with coordinates.
@@ -118,5 +155,24 @@ extension PlaceSearchService: MKLocalSearchCompleterDelegate {
             suggestions = []
             failed = true
         }
+    }
+}
+
+// MARK: - CLLocationManagerDelegate
+
+// The main actor creates the location manager too, so these also run on the main queue.
+extension PlaceSearchService: CLLocationManagerDelegate {
+
+    nonisolated public func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let coordinate = locations.last?.coordinate else { return }
+        MainActor.assumeIsolated {
+            guard !pinnedFocus else { return }
+            // Applies from the next keystroke; the usual path uses the cached fix instead.
+            setRegion(around: coordinate, radius: Self.nearbyRadius)
+        }
+    }
+
+    nonisolated public func locationManager(_ manager: CLLocationManager, didFailWithError error: any Error) {
+        // Required by `requestLocation()`. Search simply stays unbiased.
     }
 }

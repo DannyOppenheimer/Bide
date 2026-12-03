@@ -11,6 +11,9 @@ public struct BidePlan: Equatable, Sendable {
     public let isHeldBack: Bool
     /// The participant whose departure currently gates this plan.
     public let waitingOn: Participant?
+    /// Whether `waitingOn` has yet to report a journey at all, as opposed to
+    /// having a longer one and not having left.
+    public let isWaitingForEstimate: Bool
     /// Most recent travel-time estimate for this participant.
     public let travelTime: TimeInterval?
     /// Expected arrival. Before departure, this remains relative to the current time.
@@ -25,6 +28,7 @@ public struct BidePlan: Equatable, Sendable {
         departure: Date?,
         isHeldBack: Bool = false,
         waitingOn: Participant? = nil,
+        isWaitingForEstimate: Bool = false,
         travelTime: TimeInterval? = nil,
         arrival: Date? = nil,
         hasDeparted: Bool = false,
@@ -34,6 +38,7 @@ public struct BidePlan: Equatable, Sendable {
         self.departure = departure
         self.isHeldBack = isHeldBack
         self.waitingOn = waitingOn
+        self.isWaitingForEstimate = isWaitingForEstimate
         self.travelTime = travelTime
         self.arrival = arrival
         self.hasDeparted = hasDeparted
@@ -44,6 +49,11 @@ public struct BidePlan: Equatable, Sendable {
 /// Calculates one participant's departure and arrival plan from shared state.
 /// An available ETA does not imply departure; movement is tracked separately.
 public enum BidePlanner {
+
+    /// Journeys this close count as the same length. Phones setting off from
+    /// one place never measure exactly alike, and holding one back for the
+    /// other's few seconds would tell people side by side to leave apart.
+    public static let sameJourneyTolerance: TimeInterval = 2 * 60
 
     /// - Parameters:
     ///   - myTravelTime: Current on-device travel estimate, if available.
@@ -88,13 +98,15 @@ public enum BidePlanner {
             targetArrival: Date?,
             departure: Date?,
             isHeldBack: Bool = false,
-            waitingOn: Participant? = nil
+            waitingOn: Participant? = nil,
+            isWaitingForEstimate: Bool = false
         ) -> BidePlan {
             BidePlan(
                 targetArrival: targetArrival,
                 departure: departure,
                 isHeldBack: isHeldBack,
                 waitingOn: waitingOn,
+                isWaitingForEstimate: isWaitingForEstimate,
                 travelTime: myTravelTime,
                 arrival: myArrival,
                 hasDeparted: departed,
@@ -114,7 +126,8 @@ public enum BidePlanner {
                 targetArrival: target,
                 departure: nil,
                 isHeldBack: !departed,
-                waitingOn: unestimated
+                waitingOn: unestimated,
+                isWaitingForEstimate: true
             )
         }
 
@@ -129,9 +142,15 @@ public enum BidePlanner {
         }
 
         guard furthest.hasLeft else {
-            // The local participant may leave first if their journey is at least as long.
-            if let myArrival, myArrival >= furthestArrival {
-                return plan(targetArrival: target, departure: departure)
+            // The local participant leads if their journey is as long, or close
+            // enough to be the same one. Then everyone that close leaves at the
+            // longest journey's time, together rather than a minute apart.
+            if let myArrival, myArrival >= furthestArrival.addingTimeInterval(-Self.sameJourneyTolerance) {
+                let longest = Swift.max(myTravelTime ?? 0, furthest.journey ?? 0)
+                return plan(
+                    targetArrival: target,
+                    departure: target.map { $0.addingTimeInterval(-longest) }
+                )
             }
             return plan(
                 targetArrival: target,
@@ -167,14 +186,30 @@ public enum BidePlanner {
     }
 
     /// Builds the primary status line shared by cards, tiles, and Live Activities.
-    public static func headline(for plan: BidePlan, state: BideState, now: Date = Date()) -> String {
+    /// - Parameter me: The local user, to word a bide nobody else has joined.
+    public static func headline(
+        for plan: BidePlan,
+        state: BideState,
+        me: UUID? = nil,
+        now: Date = Date()
+    ) -> String {
         if state.isComplete { return "Everyone's here" }
         if plan.hasArrived { return "You're here" }
         // Departure instructions are no longer relevant once travel begins.
         if plan.hasDeparted { return "On the way" }
 
+        // A shared bide exists from the moment it is sent; until somebody else
+        // is going there is nobody to time a departure against.
+        if !state.isSolo, state.travellers.count < 2, !state.isAwaitingAnswers {
+            if state.participants.contains(where: { $0.status == .declined }) {
+                return "Nobody else can make it"
+            }
+            return me == nil || me == state.createdBy ? "Waiting for replies" : "Waiting for everyone to join"
+        }
+
         if plan.isHeldBack, let waitingOn = plan.waitingOn {
-            return "Waiting for \(BideFormat.name(waitingOn)) to leave"
+            let who = BideFormat.name(waitingOn)
+            return plan.isWaitingForEstimate ? "Waiting for \(who)'s ETA" : "Waiting for \(who) to leave"
         }
         if let departure = plan.departure {
             return BideFormat.leavePhrase(at: departure, now: now)

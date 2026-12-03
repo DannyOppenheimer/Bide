@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Reads the diagnostics the Bide apps upload.
+
+  bide-logs                       the last hour, oldest first
+  bide-logs --since 1d --level error
+  bide-logs --proc messages --grep "screen"
+  bide-logs --launches            one line per process launch, newest last
+  bide-logs --launch 3F2A         every event from one launch (any prefix)
+  bide-logs -f                    follow, like tail -f
+
+Reads $BIDE_DIAG_DIR, or ~/bide-diagnostics.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+DATA_DIR = Path(os.environ.get("BIDE_DIAG_DIR", Path.home() / "bide-diagnostics"))
+LEVELS = ["debug", "info", "notice", "error", "fault"]
+COLORS = {"notice": "\033[33m", "error": "\033[31m", "fault": "\033[1;31m"}
+RESET = "\033[0m"
+
+
+def parse_since(text: str) -> datetime:
+    match = re.fullmatch(r"(\d+)([smhd])", text)
+    if not match:
+        sys.exit(f"--since takes a number and s, m, h or d, like 30m: {text}")
+    amount, unit = int(match.group(1)), match.group(2)
+    seconds = amount * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+    return datetime.now(timezone.utc) - timedelta(seconds=seconds)
+
+
+def files_since(since: datetime):
+    first = since.strftime("%Y-%m-%d")
+    return sorted(p for p in DATA_DIR.glob("*.jsonl") if p.stem >= first)
+
+
+def read(paths, offsets=None):
+    for path in paths:
+        start = (offsets or {}).get(path, 0)
+        with path.open("rb") as file:
+            file.seek(start)
+            for raw in file:
+                if not raw.endswith(b"\n"):
+                    break
+                start += len(raw)
+                try:
+                    yield json.loads(raw)
+                except ValueError:
+                    continue
+        if offsets is not None:
+            offsets[path] = start
+
+
+def matches(event, args, since_ms):
+    if event.get("t", 0) < since_ms:
+        return False
+    if LEVELS.index(event.get("lvl", "info")) < LEVELS.index(args.level):
+        return False
+    if args.proc and event.get("proc") != args.proc:
+        return False
+    if args.install and not event.get("install", "").upper().startswith(args.install.upper()):
+        return False
+    if args.launch and not event.get("launch", "").upper().startswith(args.launch.upper()):
+        return False
+    if args.category and event.get("cat") != args.category:
+        return False
+    if args.grep:
+        haystack = event.get("msg", "") + " " + json.dumps(event.get("meta", {}))
+        if not re.search(args.grep, haystack, re.IGNORECASE):
+            return False
+    return True
+
+
+def stamp(ms: int, utc: bool) -> str:
+    moment = datetime.fromtimestamp(ms / 1000, timezone.utc)
+    if not utc:
+        moment = moment.astimezone()
+    return moment.strftime("%m-%d %H:%M:%S.") + f"{ms % 1000:03d}"
+
+
+def show(event, args, color):
+    level = event.get("lvl", "?")
+    meta = event.get("meta", {})
+    details = " ".join(f"{k}={v}" for k, v in sorted(meta.items()) if k != "stack")
+    line = (
+        f"{stamp(event.get('t', 0), args.utc)}  {event.get('proc', '?'):<8} "
+        f"{level:<6} {event.get('cat', ''):<10} {event.get('msg', '')}"
+        + (f"  {details}" if details else "")
+        + f"  [{event.get('launch', '')[:8]}]"
+    )
+    if color and level in COLORS:
+        line = COLORS[level] + line + RESET
+    print(line)
+    if "stack" in meta:
+        for frame in meta["stack"].splitlines():
+            print("      " + frame)
+
+
+def show_launches(events):
+    launches = {}
+    for event in events:
+        key = event.get("launch", "?")
+        entry = launches.setdefault(key, {
+            "first": event, "count": 0, "worst": "debug", "last": event,
+        })
+        entry["count"] += 1
+        entry["last"] = event
+        if LEVELS.index(event.get("lvl", "info")) > LEVELS.index(entry["worst"]):
+            entry["worst"] = event.get("lvl", "info")
+    for launch, entry in sorted(launches.items(), key=lambda kv: kv[1]["first"].get("t", 0)):
+        first, last = entry["first"], entry["last"]
+        print(
+            f"{launch[:8]}  {stamp(first.get('t', 0), False)}  {first.get('proc', '?'):<8} "
+            f"{first.get('build', '?'):<12} {first.get('os', '?'):<12} {first.get('device', '?'):<12} "
+            f"{entry['count']:>4} events  worst={entry['worst']:<6} last: {last.get('cat', '')}: {last.get('msg', '')}"
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--since", default="1h", help="how far back: 30m, 6h, 2d (default 1h)")
+    parser.add_argument("--level", default="info", choices=LEVELS, help="lowest level shown")
+    parser.add_argument("--proc", choices=["app", "messages", "widgets"])
+    parser.add_argument("--category", "-c")
+    parser.add_argument("--install", help="install ID prefix")
+    parser.add_argument("--launch", help="launch ID prefix")
+    parser.add_argument("--grep", "-g", help="regex over message and metadata")
+    parser.add_argument("--launches", action="store_true", help="summarise launches instead")
+    parser.add_argument("--json", action="store_true", help="raw JSON lines")
+    parser.add_argument("--utc", action="store_true", help="UTC times instead of local")
+    parser.add_argument("-f", "--follow", action="store_true")
+    args = parser.parse_args()
+
+    if not DATA_DIR.exists():
+        sys.exit(f"No diagnostics yet: {DATA_DIR} does not exist")
+
+    since = parse_since(args.since)
+    since_ms = int(since.timestamp() * 1000)
+    color = sys.stdout.isatty() and not args.json
+
+    def emit(events):
+        for event in events:
+            if args.json:
+                print(json.dumps(event, sort_keys=True))
+            else:
+                show(event, args, color)
+
+    offsets = {}
+    events = [e for e in read(files_since(since), offsets) if matches(e, args, since_ms)]
+    # Uploads arrive late and out of order; sort by when things happened.
+    events.sort(key=lambda e: (e.get("t", 0), e.get("launch", ""), e.get("seq", 0)))
+
+    if args.launches:
+        show_launches(events)
+        return
+    emit(events)
+
+    while args.follow:
+        time.sleep(1)
+        fresh = [e for e in read(files_since(since), offsets) if matches(e, args, since_ms)]
+        fresh.sort(key=lambda e: (e.get("t", 0), e.get("launch", ""), e.get("seq", 0)))
+        emit(fresh)
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass

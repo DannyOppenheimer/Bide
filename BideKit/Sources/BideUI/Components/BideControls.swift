@@ -194,6 +194,9 @@ public struct ParticipantTile: View {
     private let grade: DelayGrade?
     private let now: Date
     private let avatarSize: CGFloat
+    /// Whether an ETA is on its way, shown as the animated mark instead of
+    /// the status text. Off on the Live Activity, which can't animate it.
+    private let isEstimating: Bool
 
     public init(
         name: String,
@@ -207,7 +210,8 @@ public struct ParticipantTile: View {
         showsSchedule: Bool = true,
         grade: DelayGrade? = nil,
         now: Date = Date(),
-        avatarSize: CGFloat = BideMetrics.avatarSize
+        avatarSize: CGFloat = BideMetrics.avatarSize,
+        isEstimating: Bool = false
     ) {
         self.name = name
         self.initial = initial
@@ -221,6 +225,7 @@ public struct ParticipantTile: View {
         self.grade = grade
         self.now = now
         self.avatarSize = avatarSize
+        self.isEstimating = isEstimating
     }
 
     /// - Parameter me: Local user identifier used to label their tile as "You".
@@ -244,7 +249,10 @@ public struct ParticipantTile: View {
             showsSchedule: showsSchedule,
             grade: participant.delayGrade,
             now: now,
-            avatarSize: avatarSize
+            avatarSize: avatarSize,
+            // Accepted with no journey yet: their phone is still working it out.
+            isEstimating: participant.status == .accepted
+                && participant.remainingTravel(now: now) == nil
         )
     }
 
@@ -326,6 +334,16 @@ public struct ParticipantTile: View {
                 }
                 .font(BideFont.caption)
             }
+        } else if isEstimating {
+            // The hidden status keeps the caption line's height, so the tile
+            // doesn't jump when the ETA lands; VoiceOver still reads it.
+            Text(status)
+                .font(BideFont.caption)
+                .hidden()
+                .overlay {
+                    BideMarkLoader(dotDiameter: 4, color: BideColor.secondaryText)
+                        .accessibilityHidden(true)
+                }
         } else {
             Text(status)
                 .font(BideFont.caption)
@@ -342,6 +360,7 @@ public struct ParticipantTile: View {
         }
         HStack(spacing: 16) {
             ParticipantTile(name: "Sarah", initial: "S", mode: .driving, status: "Waiting...")
+            ParticipantTile(name: "Ana", initial: "A", mode: .walking, status: "Waiting...", isEstimating: true)
             ParticipantTile(
                 name: "Michael",
                 initial: "M",

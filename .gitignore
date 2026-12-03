@@ -17,3 +17,9 @@ DerivedData/
 # Local Supabase CLI state; `.temp` may contain credentials.
 backend/supabase/.temp/
 backend/supabase/.branches/
+
+# Diagnostics receiver settings.
+backend/diagnostics/.env
+
+# Push worker settings: database URL and APNs key location.
+backend/push/.env

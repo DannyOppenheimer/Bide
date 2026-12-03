@@ -1,13 +1,8 @@
 import Foundation
 import BideKit
 
-/// Supabase configuration and shared service instances.
-/// The publishable key is protected by row-level security; database credentials
-/// must never be added to the app or repository.
+/// Shared service instances for the container app.
 struct BideBackend {
-
-    static let projectURL = "https://bide-api.trybide.app"
-    static let publishableKey = "sb_publishable_chI0lvqoF4--6NzZAt_tcE_CNw4M5nj"
 
     let auth: BideAuthProvider
     let api: any BideAPI
@@ -16,12 +11,14 @@ struct BideBackend {
     static let shared = BideBackend()
 
     private init() {
-        guard let configuration = SupabaseConfiguration(projectURL: Self.projectURL, anonKey: Self.publishableKey) else {
-            // A malformed compile-time endpoint prevents the app from functioning.
-            preconditionFailure("BideBackend.projectURL is not a valid URL: \(Self.projectURL)")
-        }
-
-        let auth = BideAuthProvider(configuration: configuration)
+        let configuration = SupabaseConfiguration.production
+        // The session lives in the App Group's keychain so the Messages
+        // extension can act for the same account. The app alone moves a token
+        // saved by an earlier build into it.
+        let auth = BideAuthProvider(
+            configuration: configuration,
+            store: KeychainTokenStore.shared(adoptingUnsharedItem: true)
+        )
         self.auth = auth
         self.api = SupabaseAPIClient(configuration: configuration, sessionProvider: auth)
     }
