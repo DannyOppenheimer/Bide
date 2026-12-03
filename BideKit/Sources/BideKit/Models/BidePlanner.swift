@@ -213,7 +213,7 @@ public enum BidePlanner {
         return BidePlan(
             targetArrival: state.scheduledFor ?? mine.etaTimestamp,
             departure: leave,
-            travelTime: mine.etaTimestamp.map { max(0, $0.timeIntervalSince(now)) },
+            travelTime: mine.etaTimestamp.map { Swift.max(0, $0.timeIntervalSince(now)) },
             arrival: mine.etaTimestamp,
             hasDeparted: hasDeparted || isFlying,
             hasArrived: mine.status == .arrived
