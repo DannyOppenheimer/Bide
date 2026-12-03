@@ -143,6 +143,18 @@ extension View {
         #endif
     }
 
+    /// Input settings for codes such as flight numbers: capitals, no corrections.
+    func bideCodeInput() -> some View {
+        #if os(iOS)
+        self
+            .textInputAutocapitalization(.characters)
+            .autocorrectionDisabled()
+            .submitLabel(.done)
+        #else
+        self.autocorrectionDisabled()
+        #endif
+    }
+
     /// Uses an inline navigation title on iOS and the platform default elsewhere.
     func bideInlineNavigationTitle() -> some View {
         #if os(iOS)

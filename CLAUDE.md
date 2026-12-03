@@ -12,10 +12,10 @@ knows to leave later.
   push (no UIApplication.shared), use background location, or start
   a Live Activity.
 - The extension MAY make the server writes a tap asks for (create on
-  send, accept, decline, change, leave) through `ExtensionServer`, in
-  the foreground only. It uses the session the app keeps in the App
-  Group keychain (`KeychainTokenStore.shared`) and never creates an
-  account. Both processes read the stored session before refreshing:
+  send, accept, decline, change, leave, and the flight entered with
+  them) through `ExtensionServer`, in the foreground only. It uses
+  the session the app keeps in the App Group keychain
+  (`KeychainTokenStore.shared`) and never creates an account. Both processes read the stored session before refreshing:
   refresh tokens rotate, and refreshing from a stale copy revokes the
   session.
 - A staged tile is not a sent one. Record nothing (occupancy, pending
@@ -26,11 +26,25 @@ knows to leave later.
   APNs registration, ActivityKit.
 - Pushes come from `backend/push`, which listens for the `bide_push`
   notifications raised by database triggers. See
-  docs/push-notifications.md.
+  docs/push-notifications.md. It also deletes finished bides every ten
+  minutes (`delete_finished_bides`), by the same rule as
+  `BideState.isExpired`: six hours past due with nobody still on the way.
+- Flights are looked up by `backend/flights` (FlightAware AeroAPI),
+  never from a device: the key stays on the server, and the traveller's
+  phone is offline in the air. See docs/flights.md.
 - App and extension share state via App Group
   `group.app.trybide.bide`. Never assume shared memory.
 - ETAs computed on-device via MKDirections. The server receives an
   arrival TIMESTAMP, never a location. This is a privacy commitment.
+  One exception: someone travelling by air may give their flight
+  number and date. With the flight's public schedule (its airports and
+  times), that is the only thing the server holds about where a person
+  is. It lives on that person's participant row and goes when the row
+  does: when they stop flying, leave, or the bide is deleted. The server
+  turns the flight's gate arrival into their arrival timestamp; the
+  phone adds the trip from the arrival airport, worked out from the
+  airport, not from where they are. Nothing stores the aircraft's
+  position.
 
 ## ETA policy
 Anchor-and-countdown: call MKDirections once, count down locally,
@@ -64,8 +78,9 @@ walking), or every 60s inside the final 5 minutes.
   queue that uploads to the home server; read it with
   `backend/diagnostics/bide-logs`. Crashes and main-thread hangs are
   recorded automatically. See docs/diagnostics.md.
-- Never log a location, a tile or invite URL, a place name, or message
-  text. The privacy commitment above covers diagnostics too.
+- Never log a location, a tile or invite URL, a place name, a flight
+  number or airport, or message text. The privacy commitment above
+  covers diagnostics too.
 
 ## Build check
 xcodebuild -scheme Bide -destination 'generic/platform=iOS' build

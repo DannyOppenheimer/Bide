@@ -70,6 +70,9 @@ public struct BidePlanForm: View {
     @Binding private var draft: BidePlanDraft
     private let style: Style
     private let search: PlaceSearchService
+    /// Where the user and the destination are relative to airports, for the
+    /// flight fields; `nil` asks every question.
+    private let flightContext: FlightFormContext?
     private let isBusy: Bool
     private let action: () -> Void
     /// Optional cancel action used by inline editors.
@@ -83,6 +86,7 @@ public struct BidePlanForm: View {
         draft: Binding<BidePlanDraft>,
         style: Style,
         search: PlaceSearchService,
+        flightContext: FlightFormContext? = nil,
         isBusy: Bool = false,
         cancel: (() -> Void)? = nil,
         action: @escaping () -> Void
@@ -90,6 +94,7 @@ public struct BidePlanForm: View {
         self._draft = draft
         self.style = style
         self.search = search
+        self.flightContext = flightContext
         self.isBusy = isBusy
         self.cancel = cancel
         self.action = action
@@ -116,6 +121,16 @@ public struct BidePlanForm: View {
 
             schedule
 
+            if draft.mode == .flying {
+                FlightDetailsSection(
+                    flight: $draft.flight,
+                    meetingAt: draft.scheduledFor,
+                    destination: draft.destination,
+                    context: flightContext
+                )
+                .transition(.opacity)
+            }
+
             if style.showsArrivalStyle {
                 arrivalStyle
             }
@@ -140,6 +155,7 @@ public struct BidePlanForm: View {
             }
         }
         .animation(.easeOut(duration: 0.2), value: unavailableMode)
+        .animation(.easeOut(duration: 0.2), value: draft.mode)
     }
 
     // MARK: - Date and time
@@ -216,11 +232,13 @@ public struct BidePlanForm: View {
 }
 
 /// Sheet containing a native date or time picker and an ASAP option.
-private struct SchedulePicker: View {
+struct SchedulePicker: View {
 
     @Binding var scheduledFor: Date?
     let components: DatePickerComponents
     let title: String
+    /// Whether to offer "Leave now" while the selection is still the current minute.
+    var offersASAP = true
 
     @Environment(\.dismiss) private var dismiss
 
@@ -262,7 +280,7 @@ private struct SchedulePicker: View {
                     .tint(BideColor.primaryText)
 
                 // Show the ASAP option only while the selection remains the current minute.
-                if isEffectivelyNow {
+                if offersASAP, isEffectivelyNow {
                     Button("Leave now — as soon as everyone can") {
                         scheduledFor = nil
                         dismiss()

@@ -1,10 +1,16 @@
 """Sends APNs pushes for changes in a bide to everyone else in it.
 
-Listens on the `bide_push` channel, which the triggers in migration
-20261203120000_push_notifications.sql notify on: someone joined, answered,
-set off, arrived or left, or the plan changed. Each push shows a short line
-("Sam is coming to Joe's") and carries `content-available`, so the app
-refreshes as it arrives.
+Listens on the `bide_push` channel, which the triggers in migrations
+20261203120000_push_notifications.sql and 20261203130000_flight_tracking.sql
+notify on: someone joined, answered, set off, arrived or left, the plan
+changed, or a traveller's flight took off, landed or slipped. Each push shows
+a short line ("Sam is coming to Joe's") and carries `content-available`, so
+the app refreshes as it arrives. The traveller's own phone gets a silent push
+for their flight's progress, so it starts timing the trip out of the airport
+as soon as the plane is in.
+
+Every ten minutes it also deletes the bides that are over (see migration
+20261203140000_delete_finished_bides.sql).
 
 Environment:
 
@@ -29,6 +35,8 @@ import jwt
 import psycopg
 
 CHANNEL = "bide_push"
+# How often finished bides are deleted.
+SWEEP_EVERY = 10 * 60
 DATABASE_URL = os.environ["BIDE_PUSH_DATABASE_URL"]
 TEAM_ID = os.environ.get("APNS_TEAM_ID", "")
 KEY_ID = os.environ.get("APNS_KEY_ID", "")
@@ -99,6 +107,8 @@ def describe(event: dict, destination: str, name: str):
         return f"The plan for {destination} changed"
     if kind == "departed":
         return f"{name} has set off for {destination}"
+    if kind == "flight":
+        return describe_flight(event, name)
     if kind == "removed":
         if event.get("status") in ("accepted", "arrived"):
             return f"{name} isn't coming to {destination} any more"
@@ -115,6 +125,52 @@ def describe(event: dict, destination: str, name: str):
     return None
 
 
+def describe_flight(event: dict, name: str):
+    """The line for a traveller's flight. Lateness rather than times: the
+    server does not know the reader's time zone."""
+    status = event.get("flight_status")
+    old = event.get("old_flight_status")
+    if status != old:
+        if status == "airborne":
+            return f"{name}'s flight has taken off"
+        # Polling can miss the landing and see the gate arrival first.
+        if status == "landed" or (status == "arrived" and old in ("scheduled", "departed", "airborne")):
+            return f"{name} has landed"
+        if status == "cancelled":
+            return f"{name}'s flight was cancelled"
+        if status == "diverted":
+            return f"{name}'s flight was diverted"
+        return None
+    late = event.get("late_minutes") or 0
+    old_late = event.get("old_late_minutes") or 0
+    if late >= 15:
+        return f"{name}'s flight is running {late // 5 * 5} min late"
+    if old_late >= 15:
+        return f"{name}'s flight is back on time"
+    return None
+
+
+async def wake_traveller(event: dict, db: psycopg.AsyncConnection, apns: APNs) -> None:
+    """A silent push to the traveller's own phones: their app stops timing the
+    trip to the departure airport once the flight leaves, and starts timing
+    the one out of the arrival airport once it lands."""
+    if event.get("flight_status") == event.get("old_flight_status"):
+        return
+    async with db.cursor() as cur:
+        await cur.execute(
+            "select apns_token, apns_environment from public.devices where user_id = %s",
+            (event.get("user_id"),),
+        )
+        devices = await cur.fetchall()
+    bide_id = event.get("bide_id")
+    payload = {"aps": {"content-available": 1}, "bide_id": bide_id, "kind": "flight"}
+    for token, environment in devices:
+        try:
+            await apns.send(environment, token, payload, alert=False, collapse_id=f"{bide_id}-flight")
+        except httpx.HTTPError as error:
+            log.warning("APNs request failed: %s", error)
+
+
 async def handle(event: dict, db: psycopg.AsyncConnection, apns: APNs) -> None:
     bide_id = event.get("bide_id")
     actor = event.get("user_id")
@@ -128,6 +184,10 @@ async def handle(event: dict, db: psycopg.AsyncConnection, apns: APNs) -> None:
             return
         destination = row[0]
 
+    if event.get("kind") == "flight":
+        await wake_traveller(event, db, apns)
+
+    async with db.cursor() as cur:
         # Everyone else still in it. Someone who declined hears nothing more.
         await cur.execute(
             """
@@ -190,8 +250,30 @@ async def run(apns: APNs) -> None:
         await db.close()
 
 
+async def sweep() -> None:
+    """Deletes finished bides every ten minutes, on its own connection."""
+    while True:
+        try:
+            async with await psycopg.AsyncConnection.connect(DATABASE_URL, autocommit=True) as db:
+                while True:
+                    async with db.cursor() as cur:
+                        await cur.execute("select public.delete_finished_bides()")
+                        (deleted,) = await cur.fetchone()
+                    if deleted:
+                        log.info("deleted %s finished bides", deleted)
+                    await asyncio.sleep(SWEEP_EVERY)
+        except (psycopg.OperationalError, OSError) as error:
+            log.warning("sweep lost the database (%s); retrying in a minute", error)
+        except psycopg.errors.UndefinedFunction:
+            log.error("delete_finished_bides is missing; apply migration 20261203140000")
+            return
+        await asyncio.sleep(60)
+
+
 async def main() -> None:
     apns = APNs()
+    # Kept referenced so the task is not collected.
+    sweeper = asyncio.create_task(sweep())
     delay = 1
     while True:
         try:

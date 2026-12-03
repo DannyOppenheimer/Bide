@@ -5,22 +5,27 @@ import BideKit
 public struct TravelModeRow: View {
 
     @Binding private var selection: TravelMode
+    private let modes: [TravelMode]
     private let size: CGFloat
     private let onUnavailable: ((TravelMode) -> Void)?
 
+    /// - Parameter modes: The modes offered, such as only the ground ones for
+    ///   getting to an airport.
     public init(
         selection: Binding<TravelMode>,
+        modes: [TravelMode] = TravelMode.displayOrder,
         size: CGFloat = BideMetrics.modeButtonSize,
         onUnavailable: ((TravelMode) -> Void)? = nil
     ) {
         self._selection = selection
+        self.modes = modes
         self.size = size
         self.onUnavailable = onUnavailable
     }
 
     public var body: some View {
         HStack(spacing: 10) {
-            ForEach(TravelMode.displayOrder) { mode in
+            ForEach(modes) { mode in
                 button(for: mode)
             }
         }

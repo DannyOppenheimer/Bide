@@ -47,7 +47,7 @@ BideLog.error("action", "Insert failed", ["code": "4"])
 The server receives arrival timestamps, never where anyone is, and
 diagnostics are held to that too. Do not log coordinates, tile or invite
 URLs (their query strings carry the destination's coordinates), place names,
-destination names, or message text. Log IDs, states, counts, sizes, and
+destination names, flight numbers, or message text. Log IDs, states, counts, sizes, and
 error codes.
 
 Both ends enforce it as a backstop. A key containing a word like `lat`,

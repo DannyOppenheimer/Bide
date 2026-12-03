@@ -7,6 +7,12 @@ the app refreshes on arrival, whether it is open, in the background, or has
 to be woken. ETA updates alone push nothing: they come every few minutes from
 every traveller, and the apps poll for them while open.
 
+A flight is the exception: when someone's flight takes off, lands, is
+cancelled or diverted, or its lateness moves by a 15-minute step, everyone
+else gets a push ("Sam's flight is running 25 min late"), and the traveller's
+own phone gets a silent one so it switches what it tracks. See
+docs/flights.md.
+
 ## How it fits together
 
 1. **Database:** triggers on `participants` and `bides` (migration
@@ -15,7 +21,9 @@ every traveller, and the apps poll for them while open.
 2. **Worker** (`backend/push/worker.py`, container `bide-push`): listens on
    that channel, looks up the bide's other participants and their devices,
    and sends through APNs with token authentication. It drops tokens that
-   APNs reports dead.
+   APNs reports dead. Every ten minutes it also runs
+   `delete_finished_bides()`, which deletes bides six hours past due that
+   nobody is still on the way to (see backend/README.md).
 3. **App** (`Bide/App/Services/PushController.swift`):
    - Asks for notification permission after sign-in, and registers with APNs
      either way.

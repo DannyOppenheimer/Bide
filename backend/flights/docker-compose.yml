@@ -1,0 +1,28 @@
+# Looks up flights for people flying to a bide; see docs/flights.md.
+#
+#   cd backend/flights && docker compose up -d --build
+#
+# .env beside this file sets BIDE_FLIGHTS_DATABASE_URL and AEROAPI_KEY_FILE,
+# the path on this host of a file holding the AeroAPI key alone. Without the
+# key it looks nothing up and logs that it can't.
+
+name: bide-flights
+
+services:
+  worker:
+    build: .
+    container_name: bide-flights
+    restart: unless-stopped
+    environment:
+      BIDE_FLIGHTS_DATABASE_URL: ${BIDE_FLIGHTS_DATABASE_URL:?set BIDE_FLIGHTS_DATABASE_URL in .env}
+      AEROAPI_KEY_PATH: /run/secrets/aeroapi-key
+    volumes:
+      - ${AEROAPI_KEY_FILE:-/dev/null}:/run/secrets/aeroapi-key:ro
+    # Reaches the database by its container name on Supabase's network.
+    networks: [bide]
+    read_only: true
+
+networks:
+  bide:
+    name: bide_default
+    external: true

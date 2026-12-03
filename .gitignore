@@ -23,3 +23,6 @@ backend/diagnostics/.env
 
 # Push worker settings: database URL and APNs key location.
 backend/push/.env
+
+# Flights worker settings: database URL and AeroAPI key location.
+backend/flights/.env

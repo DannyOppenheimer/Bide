@@ -93,14 +93,22 @@ public enum BideFormat {
     }
 
     /// Formats a departure as an immediate instruction, countdown, or date and time.
-    public static func leavePhrase(at departure: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+    /// - Parameter place: Where to leave for, when it isn't the destination,
+    ///   as in "Leave for JFK in 20 minutes".
+    public static func leavePhrase(
+        at departure: Date,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        toward place: String? = nil
+    ) -> String {
         let interval = departure.timeIntervalSince(now)
+        let leave = place.map { "Leave for \($0)" } ?? "Leave"
 
-        if interval <= 60 { return "Leave now" }
-        if interval < 60 * 60 { return "Leave in \(duration(interval))" }
+        if interval <= 60 { return "\(leave) now" }
+        if interval < 60 * 60 { return "\(leave) in \(duration(interval))" }
 
         let dayPart = day(departure, now: now, calendar: calendar).lowercased()
-        return "Leave \(dayPart) at \(time(departure))"
+        return "\(leave) \(dayPart) at \(time(departure))"
     }
 
     /// Formats a participant's journey state for the roster and accessibility labels.
@@ -112,7 +120,9 @@ public enum BideFormat {
         // Watchers are normally absent from rosters but still need accessible text.
         case .watching: "Following along"
         case .accepted:
-            participant.remainingTravel(now: now).map(duration) ?? "Waiting..."
+            participant.remainingTravel(now: now).map(duration)
+                ?? participant.flight.map(flightNote)
+                ?? "Waiting..."
         }
     }
 

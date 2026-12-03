@@ -34,6 +34,10 @@ final class MessagesModel {
     var changeDraft = BidePlanDraft()
     /// Recipient travel mode, independent from the compose draft's mode.
     var replyMode: TravelMode = .walking
+    /// The recipient's flight, when ``replyMode`` is flying.
+    var replyFlight = FlightDraft()
+    /// Whether the user, or a destination, is at an airport, for flights.
+    let flightContext = FlightFormContext(locations: LocationService(background: false))
     /// Opaque key for the open conversation, set by the view controller.
     @ObservationIgnored var conversationKey: String?
     /// A tile waiting in this conversation's input field, not yet sent.
@@ -58,7 +62,7 @@ final class MessagesModel {
     /// Replaces an unanswered invitation's tile with the changed plan.
     @ObservationIgnored var onChange: ((BidePlanDraft, PendingInvite) -> Void)?
     /// Hands acceptance to the container app for identity and continuous ETA work.
-    @ObservationIgnored var onAccept: ((BideTileMessage, TravelMode, Date?) -> Void)?
+    @ObservationIgnored var onAccept: ((BideTileMessage, TravelMode, Date?, FlightPlan?) -> Void)?
     @ObservationIgnored var onDecline: ((BideTileMessage) -> Void)?
     /// Hands a tracking request to the container app without starting a local ETA.
     @ObservationIgnored var onTrack: ((BideTileMessage) -> Void)?
@@ -157,6 +161,11 @@ final class MessagesModel {
         // and set the departure recorded by an Accept made before this one lands.
         preview = nil
         previewFailed = false
+        // A flight's timing comes from the flight once it has been looked up.
+        guard replyMode.isGround else {
+            previewFailed = true
+            return
+        }
         previewTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -261,7 +270,19 @@ final class MessagesModel {
         return .occupied(occupying)
     }
 
+    /// The recipient's flight, or `nil` when not flying or not yet valid.
+    func replyFlightPlan(for tile: BideTileMessage) -> FlightPlan? {
+        guard replyMode == .flying else { return nil }
+        return replyFlight.plan(meetingAt: tile.invite.scheduledFor)
+    }
+
+    /// Whether Accept has what it needs: a flight number, when flying.
+    func canAccept(_ tile: BideTileMessage) -> Bool {
+        replyMode != .flying || replyFlightPlan(for: tile) != nil
+    }
+
     func accept(_ tile: BideTileMessage) {
+        guard canAccept(tile) else { return }
         isWorking = true
         defer { isWorking = false }
 
@@ -271,7 +292,7 @@ final class MessagesModel {
             LocalAnswer(status: .accepted, mode: replyMode, leaveAt: leaveAt, invite: tile.invite),
             for: tile.invite.bideID
         )
-        onAccept?(tile, replyMode, leaveAt)
+        onAccept?(tile, replyMode, leaveAt, replyFlightPlan(for: tile))
         screen = .status(BideTileMessage(invite: tile.invite, answer: .accepted, leaveAt: leaveAt), .sender)
     }
 

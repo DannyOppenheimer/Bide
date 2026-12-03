@@ -197,6 +197,8 @@ public struct ParticipantTile: View {
     /// Whether an ETA is on its way, shown as the animated mark instead of
     /// the status text. Off on the Live Activity, which can't animate it.
     private let isEstimating: Bool
+    /// A line under the journey, such as the flight: "UA 123 · 25 min late".
+    private let note: String?
 
     public init(
         name: String,
@@ -211,7 +213,8 @@ public struct ParticipantTile: View {
         grade: DelayGrade? = nil,
         now: Date = Date(),
         avatarSize: CGFloat = BideMetrics.avatarSize,
-        isEstimating: Bool = false
+        isEstimating: Bool = false,
+        note: String? = nil
     ) {
         self.name = name
         self.initial = initial
@@ -226,6 +229,7 @@ public struct ParticipantTile: View {
         self.now = now
         self.avatarSize = avatarSize
         self.isEstimating = isEstimating
+        self.note = note
     }
 
     /// - Parameter me: Local user identifier used to label their tile as "You".
@@ -244,15 +248,19 @@ public struct ParticipantTile: View {
             status: BideFormat.participantStatus(participant, now: now),
             travelTime: participant.remainingTravel(now: now),
             arrival: participant.arrival(now: now),
-            hasDeparted: participant.hasLeft,
+            // A flight's arrival counts down before they leave home.
+            hasDeparted: participant.hasFixedArrival,
             scheduledArrival: scheduledArrival,
             showsSchedule: showsSchedule,
             grade: participant.delayGrade,
             now: now,
             avatarSize: avatarSize,
             // Accepted with no journey yet: their phone is still working it out.
+            // A flight being looked up says so instead.
             isEstimating: participant.status == .accepted
                 && participant.remainingTravel(now: now) == nil
+                && participant.flight == nil,
+            note: participant.etaTimestamp == nil ? nil : participant.flight.map(BideFormat.flightNote)
         )
     }
 
@@ -276,7 +284,8 @@ public struct ParticipantTile: View {
             showsSchedule: showsSchedule,
             grade: participant.grade,
             now: now,
-            avatarSize: avatarSize
+            avatarSize: avatarSize,
+            note: participant.note
         )
     }
 
@@ -288,12 +297,17 @@ public struct ParticipantTile: View {
                 .foregroundStyle(BideColor.primaryText)
             journey
                 .foregroundStyle(grade.map(BideColor.delay) ?? BideColor.secondaryText)
+            if let note {
+                Text(note)
+                    .font(BideFont.caption)
+                    .foregroundStyle(BideColor.secondaryText)
+            }
         }
         .lineLimit(1)
         // Allow long schedule labels to fit when four tiles share the width.
         .minimumScaleFactor(0.6)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(name), \(status)")
+        .accessibilityLabel([name, status, note].compactMap { $0 }.joined(separator: ", "))
     }
 
     /// Shows a fixed journey duration before departure and a live countdown

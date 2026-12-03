@@ -51,9 +51,18 @@ public final class MapKitETAEngine: ETAEngine {
     // MARK: - One-shot
 
     public func estimate(to destination: Destination, mode: TravelMode) async throws(ETAError) -> ETAReading {
-        guard mode.isSelectable else { throw ETAError.unsupportedMode(mode) }
+        guard mode.isGround else { throw ETAError.unsupportedMode(mode) }
         let origin = try await locations.currentLocation()
         return try await Self.anchor(from: origin, to: destination, mode: mode).reading
+    }
+
+    public func estimate(
+        from origin: Destination,
+        to destination: Destination,
+        mode: TravelMode
+    ) async throws(ETAError) -> ETAReading {
+        guard mode.isGround else { throw ETAError.unsupportedMode(mode) }
+        return try await Self.anchor(from: origin.location, to: destination, mode: mode).reading
     }
 
     // MARK: - Tracking
@@ -105,7 +114,7 @@ public final class MapKitETAEngine: ETAEngine {
         anchorTask = Task { [weak self] in
             guard let self else { return }
             do {
-                guard mode.isSelectable else { throw ETAError.unsupportedMode(mode) }
+                guard mode.isGround else { throw ETAError.unsupportedMode(mode) }
                 let here = try await locations.currentLocation()
                 guard !Task.isCancelled else { return }
                 note(here)

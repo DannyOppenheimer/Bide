@@ -29,6 +29,20 @@ public protocol BideAPI: Sendable {
         status: ParticipantStatus
     ) async throws(APIError) -> Participant
 
+    /// Sets the caller's flight in a bide they are flying to. Sending the same
+    /// flight again changes nothing; a different number or day starts a new
+    /// lookup on the server.
+    func updateMyFlight(bideID: UUID, plan: FlightPlan) async throws(APIError)
+
+    /// Records how long the caller takes from the arrival gate to the
+    /// destination, as their phone worked it out. The server adds it to the
+    /// flight's arrival.
+    func updateMyFlightEgress(bideID: UUID, seconds: TimeInterval) async throws(APIError)
+
+    /// Records only that the caller has set off, leaving their ETA alone: for
+    /// the trip to a departure airport, whose ETA is not the bide's.
+    func recordDeparture(bideID: UUID, leftAt: Date) async throws(APIError)
+
     /// Updates the shared destination and arrival time. Travel mode remains per-participant.
     func updateBide(
         bideID: UUID,
@@ -114,7 +128,8 @@ public struct SupabaseAPIClient: BideAPI {
     /// PostgREST selection for a bide with embedded participants.
     private static let bideSelect = """
         id,destination_name,lat,lng,scheduled_for,arrival_style,is_solo,created_at,created_by,\
-        participants(user_id,display_name,mode,eta_timestamp,baseline_eta,travel_seconds,left_at,status,updated_at)
+        participants(user_id,display_name,mode,eta_timestamp,baseline_eta,travel_seconds,left_at,status,updated_at,\
+        \(Participant.flightColumns))
         """
 
     // MARK: Requests
@@ -220,6 +235,57 @@ public struct SupabaseAPIClient: BideAPI {
             throw APIError.notFound
         }
         return participant
+    }
+
+    public func updateMyFlight(bideID: UUID, plan: FlightPlan) async throws(APIError) {
+        // The flight number is the one thing the server holds about where
+        // someone will be; see the privacy commitment in CLAUDE.md.
+        try await patchMyRow(bideID: bideID, [
+            "flight_number": .string(plan.number.rawValue),
+            "flight_date": .string(plan.day.string),
+            "flight_access_mode": plan.accessMode.map { .string($0.rawValue) } ?? .null,
+            "flight_egress_mode": plan.egressMode.map { .string($0.rawValue) } ?? .null,
+            "flight_checked_bag": .bool(plan.checkedBag),
+        ])
+    }
+
+    public func updateMyFlightEgress(bideID: UUID, seconds: TimeInterval) async throws(APIError) {
+        try await patchMyRow(bideID: bideID, [
+            "flight_egress_seconds": .int(Int(max(0, min(seconds, 86_400)).rounded())),
+        ])
+    }
+
+    public func recordDeparture(bideID: UUID, leftAt: Date) async throws(APIError) {
+        try await patchMyRow(bideID: bideID, [
+            "left_at": .string(PostgresTimestamp.string(from: leftAt)),
+        ])
+    }
+
+    /// Patches the caller's own participant row, failing as not found when
+    /// there is none.
+    private func patchMyRow(bideID: UUID, _ fields: [String: JSONValue]) async throws(APIError) {
+        let session = try await requireSession()
+        let request = try makeRequest(
+            method: "PATCH",
+            path: "/rest/v1/participants",
+            session: session,
+            queryItems: [
+                URLQueryItem(name: "bide_id", value: "eq.\(bideID.uuidString)"),
+                URLQueryItem(name: "user_id", value: "eq.\(session.userID.uuidString)"),
+                // Only the key, so an unmatched filter is told apart from success.
+                URLQueryItem(name: "select", value: "user_id"),
+            ],
+            body: try encode(fields),
+            prefer: "return=representation"
+        )
+        let data = try await performExpectingSuccess(request)
+        let updated: [PatchedRow] = try decode(data)
+        guard !updated.isEmpty else { throw APIError.notFound }
+    }
+
+    private struct PatchedRow: Decodable {
+        let userID: UUID
+        enum CodingKeys: String, CodingKey { case userID = "user_id" }
     }
 
     public func updateBide(

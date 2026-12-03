@@ -86,6 +86,14 @@ public protocol ETAEngine: AnyObject {
     /// Produces one estimate without starting continuous tracking.
     func estimate(to destination: Destination, mode: TravelMode) async throws(ETAError) -> ETAReading
 
+    /// Produces one estimate between two places, neither of them the user's
+    /// location: from an arrival airport to the destination.
+    func estimate(
+        from origin: Destination,
+        to destination: Destination,
+        mode: TravelMode
+    ) async throws(ETAError) -> ETAReading
+
     /// Starts continuous tracking and reports each estimate or failure.
     ///
     /// - Parameter scheduledArrival: Used to delay departure detection until the trip is near.
@@ -126,6 +134,14 @@ public final class StubETAEngine: ETAEngine {
         case .success(let reading): return reading
         case .failure(let error): throw error
         }
+    }
+
+    public func estimate(
+        from origin: Destination,
+        to destination: Destination,
+        mode: TravelMode
+    ) async throws(ETAError) -> ETAReading {
+        try await estimate(to: destination, mode: mode)
     }
 
     public func startTracking(

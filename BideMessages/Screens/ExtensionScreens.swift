@@ -55,6 +55,7 @@ struct ExtensionRootView: View {
                         draft: $model.draft,
                         style: .send,
                         search: model.search,
+                        flightContext: model.flightContext,
                         isBusy: model.isWorking
                     ) {
                         model.compose()
@@ -81,6 +82,7 @@ struct ExtensionRootView: View {
                             draft: $model.changeDraft,
                             style: .change,
                             search: model.search,
+                            flightContext: model.flightContext,
                             isBusy: model.isWorking,
                             cancel: { model.cancelChange() }
                         ) {
@@ -250,6 +252,15 @@ struct RespondScreen: View {
                     model.startPreview(for: tile.invite.destination)
                 }
 
+            if model.replyMode == .flying {
+                FlightDetailsSection(
+                    flight: $model.replyFlight,
+                    meetingAt: tile.invite.scheduledFor,
+                    destination: tile.invite.destination,
+                    context: model.flightContext
+                )
+            }
+
             VStack(alignment: .leading, spacing: 2) {
                 Text(BideFormat.schedule(tile.invite.scheduledFor))
                     .font(BideFont.body)
@@ -274,6 +285,8 @@ struct RespondScreen: View {
             HStack(spacing: 12) {
                 Button("Accept") { model.accept(tile) }
                     .buttonStyle(.bidePrimary)
+                    .disabled(!model.canAccept(tile))
+                    .opacity(model.canAccept(tile) ? 1 : 0.4)
                 Button("Decline") { model.decline(tile) }
                     .buttonStyle(.bideSecondary)
             }
@@ -282,10 +295,15 @@ struct RespondScreen: View {
     }
 
     /// Whether the travel-time preview is still being computed.
-    private var isEstimating: Bool { model.preview == nil && !model.previewFailed }
+    private var isEstimating: Bool {
+        model.replyMode.isGround && model.preview == nil && !model.previewFailed
+    }
 
     /// Travel preview text, or the fallback when no estimate is available.
     private var travelLine: String {
+        if model.replyMode == .flying {
+            return "Flying to \(tile.invite.destinationName). Your flight sets your arrival."
+        }
         if let preview = model.preview {
             return "\(BideFormat.duration(preview.travelTime)) to \(tile.invite.destinationName) from this location"
         }

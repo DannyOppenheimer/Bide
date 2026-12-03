@@ -50,7 +50,7 @@ LOCATION_WORDS = {
     "lat", "lng", "lon", "long", "latitude", "longitude",
     "coord", "coords", "coordinate", "coordinates", "geo",
     "location", "position", "heading", "speed", "accuracy", "altitude",
-    "url", "query", "destination", "place", "address",
+    "url", "query", "destination", "place", "address", "flight",
 }
 CAMEL = re.compile(r"([a-z])([A-Z])")
 SPLIT = re.compile(r"[^a-z0-9]+")

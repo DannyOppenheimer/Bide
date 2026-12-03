@@ -194,7 +194,7 @@ final class DiagnosticsCenter: @unchecked Sendable {
         "lat", "lng", "lon", "long", "latitude", "longitude",
         "coord", "coords", "coordinate", "coordinates", "geo",
         "location", "position", "heading", "speed", "accuracy", "altitude",
-        "url", "query", "destination", "place", "address",
+        "url", "query", "destination", "place", "address", "flight",
     ]
 
     /// Drops location-like entries and caps sizes.

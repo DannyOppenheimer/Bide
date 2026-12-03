@@ -26,6 +26,7 @@ final class DiagnosticsTests: XCTestCase {
             "destLng": "-73.9",
             "user_location": "x",
             "destination_name": "Joe's",
+            "flight_number": "UA123",
             "tile_url": "https://trybide.app/trip?id=1",
             "screen": "compose",
             "style": "compact",

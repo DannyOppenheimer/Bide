@@ -25,15 +25,17 @@ struct ExtensionServer: Sendable {
 
     /// Creates the bide for an invitation the sender has just sent, with the
     /// sender in it, so whoever accepts finds them there.
+    /// - Parameter flight: The sender's flight, when they are flying.
     @discardableResult
-    func create(_ invite: BideInvite, mode: TravelMode) async -> Bool {
+    func create(_ invite: BideInvite, mode: TravelMode, flight: FlightPlan? = nil) async -> Bool {
         do {
             _ = try await api.createBide(invite, mode: mode, isSolo: false)
             BideLog.info("server", "Created bide on sending", ["bide": invite.bideID.uuidString])
+            await setFlight(flight, in: invite.bideID)
             return true
         } catch APIError.conflict {
             // Someone accepted before this landed and created it; join it.
-            return await join(invite, mode: mode, status: .accepted, createIfMissing: false)
+            return await join(invite, mode: mode, status: .accepted, createIfMissing: false, flight: flight)
         } catch {
             BideLog.error("server", "Create on sending failed", ["error": error.logSummary])
             return false
@@ -48,11 +50,13 @@ struct ExtensionServer: Sendable {
         _ invite: BideInvite,
         mode: TravelMode,
         status: ParticipantStatus,
-        createIfMissing: Bool
+        createIfMissing: Bool,
+        flight: FlightPlan? = nil
     ) async -> Bool {
         do {
             _ = try await api.joinBide(bideID: invite.bideID, mode: mode, status: status)
             BideLog.info("server", "Answered", ["bide": invite.bideID.uuidString, "status": status.rawValue])
+            await setFlight(flight, in: invite.bideID)
             return true
         } catch APIError.notFound {
             guard createIfMissing else {
@@ -62,6 +66,7 @@ struct ExtensionServer: Sendable {
             do {
                 _ = try await api.createBide(invite, mode: mode, isSolo: false)
                 BideLog.info("server", "Created bide on accepting", ["bide": invite.bideID.uuidString])
+                await setFlight(flight, in: invite.bideID)
                 return true
             } catch {
                 BideLog.error("server", "Create on accepting failed", ["error": error.logSummary])
@@ -73,6 +78,19 @@ struct ExtensionServer: Sendable {
                 "error": error.logSummary,
             ])
             return false
+        }
+    }
+
+    /// Sets the flight on the caller's new row, as part of the same tap. If it
+    /// fails, the app sends it from `FlightPlanStore` on its next refresh.
+    private func setFlight(_ flight: FlightPlan?, in bideID: UUID) async {
+        guard let flight else { return }
+        do {
+            try await api.updateMyFlight(bideID: bideID, plan: flight)
+            // Never the number itself: see "Never log" in CLAUDE.md.
+            BideLog.info("server", "Set flight", ["bide": bideID.uuidString])
+        } catch {
+            BideLog.error("server", "Setting the flight failed", ["error": error.logSummary])
         }
     }
 

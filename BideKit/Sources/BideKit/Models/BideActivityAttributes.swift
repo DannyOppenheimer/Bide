@@ -16,6 +16,8 @@ public struct ActivityParticipant: Codable, Hashable, Identifiable, Sendable {
     /// Whether the arrival date should count down as a fixed estimate.
     public let hasDeparted: Bool
     public let grade: DelayGrade?
+    /// A line under the journey, such as the flight.
+    public let note: String?
 
     public init(
         id: UUID,
@@ -26,7 +28,8 @@ public struct ActivityParticipant: Codable, Hashable, Identifiable, Sendable {
         travelTime: TimeInterval? = nil,
         eta: Date? = nil,
         hasDeparted: Bool = false,
-        grade: DelayGrade?
+        grade: DelayGrade?,
+        note: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -37,6 +40,7 @@ public struct ActivityParticipant: Codable, Hashable, Identifiable, Sendable {
         self.eta = eta
         self.hasDeparted = hasDeparted
         self.grade = grade
+        self.note = note
     }
 
     /// - Parameter me: Local user identifier used to label their row as "You".
@@ -50,8 +54,9 @@ public struct ActivityParticipant: Codable, Hashable, Identifiable, Sendable {
             // Completed and declined participants use their static status line.
             travelTime: participant.remainingTravel(now: now),
             eta: participant.status == .accepted ? participant.arrival(now: now) : nil,
-            hasDeparted: participant.hasLeft,
-            grade: participant.delayGrade
+            hasDeparted: participant.hasFixedArrival,
+            grade: participant.delayGrade,
+            note: participant.etaTimestamp == nil ? nil : participant.flight.map(BideFormat.flightNote)
         )
     }
 }

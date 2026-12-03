@@ -13,6 +13,8 @@ struct HomeView: View {
 
     @State private var draft = BidePlanDraft()
     @State private var search = PlaceSearchService()
+    /// Whether the user, or a destination, is at an airport, for flights.
+    @State private var flightContext = FlightFormContext(locations: LocationService())
     @State private var showingSettings = false
     @State private var isSaving = false
 
@@ -41,7 +43,13 @@ struct HomeView: View {
                 activeSessions
 
                 section("Create Solo-Bide") {
-                    BidePlanForm(draft: $draft, style: .solo, search: search, isBusy: isSaving) {
+                    BidePlanForm(
+                        draft: $draft,
+                        style: .solo,
+                        search: search,
+                        flightContext: flightContext,
+                        isBusy: isSaving
+                    ) {
                         save()
                     }
                     .bideCard()
@@ -250,6 +258,7 @@ struct HomeView: View {
                 draft: $editDraft,
                 style: .editing(isSolo: state.isSolo),
                 search: editSearch,
+                flightContext: flightContext,
                 isBusy: isEditSaving,
                 cancel: { endEditing() }
             ) {
@@ -269,12 +278,14 @@ struct HomeView: View {
 
     private func beginEditing(_ state: BideState) {
         editSearch.clear()
+        let mine = store.userID.flatMap { state.participant($0) }
         editDraft = BidePlanDraft(
             destination: state.destination,
             // Only the local participant's travel mode is editable.
-            mode: store.userID.flatMap { state.participant($0)?.mode } ?? .walking,
+            mode: mine?.mode ?? .walking,
             scheduledFor: state.scheduledFor,
-            arrivalStyle: state.arrivalStyle
+            arrivalStyle: state.arrivalStyle,
+            flight: mine?.flight.map { FlightDraft($0.plan) } ?? FlightDraft()
         )
         withAnimation(.easeOut(duration: 0.2)) { editing = state.bideID }
     }
@@ -292,7 +303,8 @@ struct HomeView: View {
                 bideID,
                 destination: destination,
                 scheduledFor: editDraft.scheduledFor,
-                mode: editDraft.mode
+                mode: editDraft.mode,
+                flight: editDraft.flightPlan
             )
             isEditSaving = false
             // Preserve the form and entered values when saving fails.

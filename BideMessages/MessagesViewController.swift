@@ -22,6 +22,8 @@ final class MessagesViewController: MSMessagesAppViewController {
     private let sessions = MessageSessionStore()
     /// Tiles in the input field, recorded as sent only once Messages sends them.
     private let staged = StagedInviteStore()
+    /// Flights entered here, for the app to send if this extension cannot.
+    private let flightPlans = FlightPlanStore()
     /// Sessions of tiles staged by this instance, so a second Send replaces
     /// the tile in the input field rather than adding another.
     private var stagedSessions: [UUID: MSSession] = [:]
@@ -39,7 +41,9 @@ final class MessagesViewController: MSMessagesAppViewController {
         )
         model.onCompose = { [weak self] draft in self?.stage(draft) }
         model.onChange = { [weak self] draft, original in self?.change(original, to: draft) }
-        model.onAccept = { [weak self] tile, mode, leaveAt in self?.accept(tile, mode: mode, leaveAt: leaveAt) }
+        model.onAccept = { [weak self] tile, mode, leaveAt, flight in
+            self?.accept(tile, mode: mode, leaveAt: leaveAt, flight: flight)
+        }
         model.onDecline = { [weak self] tile in self?.decline(tile) }
         model.onTrack = { [weak self] tile in self?.track(tile) }
         model.onNeedsRoom = { [weak self] in self?.requestPresentationStyle(.expanded) }
@@ -360,7 +364,14 @@ final class MessagesViewController: MSMessagesAppViewController {
         insert(tile, summary: "Meet at \(invite.destinationName)?", into: conversation, session: session) { [weak self] in
             self?.requestPresentationStyle(.compact)
         }
-        staged.save(StagedInvite(kind: .new, invite: invite, mode: draft.mode, conversationKey: key, stagedAt: Date()))
+        staged.save(StagedInvite(
+            kind: .new,
+            invite: invite,
+            mode: draft.mode,
+            conversationKey: key,
+            stagedAt: Date(),
+            flight: draft.flightPlan
+        ))
         model.staged = staged.invite(inConversation: key)
     }
 
@@ -398,7 +409,8 @@ final class MessagesViewController: MSMessagesAppViewController {
             invite: invite,
             mode: draft.mode,
             conversationKey: conversation.bideConversationKey,
-            stagedAt: Date()
+            stagedAt: Date(),
+            flight: draft.flightPlan
         ))
     }
 
@@ -417,7 +429,9 @@ final class MessagesViewController: MSMessagesAppViewController {
         if let session { sessions.remember(session, for: bideID) }
         stagedSessions[bideID] = nil
 
-        // The app claims this if the server write below does not land.
+        // The app claims this if the server write below does not land, and
+        // sends the flight with it.
+        if let flight = entry.flight { flightPlans.save(flight, for: bideID) }
         pending.add(PendingInvite(
             invite: invite,
             mode: entry.mode,
@@ -436,7 +450,7 @@ final class MessagesViewController: MSMessagesAppViewController {
         let server = self.server
         Task {
             switch entry.kind {
-            case .new: await server.create(invite, mode: entry.mode)
+            case .new: await server.create(invite, mode: entry.mode, flight: entry.flight)
             case .change: await server.update(invite)
             }
         }
@@ -466,8 +480,9 @@ final class MessagesViewController: MSMessagesAppViewController {
         return sessions.session(for: bideID) ?? MSSession()
     }
 
-    private func accept(_ tile: BideTileMessage, mode: TravelMode, leaveAt: Date?) {
+    private func accept(_ tile: BideTileMessage, mode: TravelMode, leaveAt: Date?, flight: FlightPlan?) {
         BideLog.info("action", "Accepting", ["bide": tile.invite.bideID.uuidString, "mode": mode.rawValue])
+        if let flight { flightPlans.save(flight, for: tile.invite.bideID) }
         guard let conversation = activeConversation else {
             BideLog.error("action", "Accept without an active conversation")
             return
@@ -494,7 +509,7 @@ final class MessagesViewController: MSMessagesAppViewController {
         let invite = tile.invite
         Task { [weak self] in
             let joined = await Self.within(seconds: 5) {
-                await server.join(invite, mode: mode, status: .accepted, createIfMissing: true)
+                await server.join(invite, mode: mode, status: .accepted, createIfMissing: true, flight: flight)
             }
             BideLog.info("action", "Joined before opening the app", [
                 "joined": String(joined ?? false),

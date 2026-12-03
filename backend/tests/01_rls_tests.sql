@@ -571,5 +571,167 @@ begin
 end
 $$;
 
+-- Flights
+do $$
+declare
+  v_bide constant uuid := 'ffffffff-0000-0000-0000-000000000001';
+  v_alice constant uuid := '11111111-1111-1111-1111-111111111111';
+  v_row public.participants;
+  v_arrives constant timestamptz := now() + interval '3 hours';
+  v_scheduled constant timestamptz := now() + interval '2 hours 40 minutes';
+  v_refused boolean := false;
+  v_updated integer;
+begin
+  perform pg_temp.become(v_alice);
+  perform public.create_bide(v_bide, 'Pier 39', 37.8087, -122.4098,
+    now() + interval '5 hours', 'on_time', false, now(), 'flying');
+
+  select * into v_row from public.participants where bide_id = v_bide and user_id = v_alice;
+  perform pg_temp.check('flying is a travel mode', v_row.mode = 'flying');
+  perform pg_temp.check('no flight number, nothing to look up', v_row.flight_status is null);
+
+  update public.participants
+     set flight_number = 'UA123', flight_date = current_date, flight_egress_mode = 'driving'
+   where bide_id = v_bide and user_id = v_alice;
+  select * into v_row from public.participants where bide_id = v_bide and user_id = v_alice;
+  perform pg_temp.check('a flight number starts a lookup', v_row.flight_status = 'pending');
+
+  begin
+    update public.participants set flight_number = 'ua 123'
+     where bide_id = v_bide and user_id = v_alice;
+  exception when check_violation then
+    v_refused := true;
+  end;
+  perform pg_temp.check('flight numbers are stored normalised', v_refused);
+
+  -- backend/flights reports the flight.
+  set session role postgres;
+  update public.participants
+     set flight_status = 'airborne', flight_from = 'JFK', flight_to = 'SFO',
+         flight_arrives_at = v_arrives, flight_arrives_scheduled_at = v_scheduled,
+         flight_checked_at = now()
+   where bide_id = v_bide and user_id = v_alice;
+  select * into v_row from public.participants where bide_id = v_bide and user_id = v_alice;
+  perform pg_temp.check('the ETA follows the gate arrival plus half an hour by default',
+    v_row.eta_timestamp = v_arrives + interval '30 minutes');
+  perform pg_temp.check('delays are graded against the scheduled arrival',
+    v_row.baseline_eta = v_scheduled + interval '30 minutes');
+  perform pg_temp.check('the journey length counts down to the ETA',
+    v_row.travel_seconds = extract(epoch from interval '3 hours 30 minutes')::integer);
+
+  -- The phone works out the trip from the arrival airport.
+  perform pg_temp.become(v_alice);
+  update public.participants set flight_egress_seconds = 1200
+   where bide_id = v_bide and user_id = v_alice;
+  select * into v_row from public.participants where bide_id = v_bide and user_id = v_alice;
+  perform pg_temp.check('the egress time replaces the default',
+    v_row.eta_timestamp = v_arrives + interval '20 minutes');
+  perform pg_temp.check('the baseline stays where it was first fixed',
+    v_row.baseline_eta = v_scheduled + interval '30 minutes');
+
+  -- After the gate, the phone times the trip out of the airport itself.
+  set session role postgres;
+  update public.participants set flight_status = 'arrived'
+   where bide_id = v_bide and user_id = v_alice;
+  perform pg_temp.become(v_alice);
+  update public.participants set eta_timestamp = v_arrives + interval '50 minutes'
+   where bide_id = v_bide and user_id = v_alice;
+  select * into v_row from public.participants where bide_id = v_bide and user_id = v_alice;
+  perform pg_temp.check('a phone''s ETA stands when the flight has not changed',
+    v_row.eta_timestamp = v_arrives + interval '50 minutes');
+
+  update public.participants set flight_number = 'UA124'
+   where bide_id = v_bide and user_id = v_alice;
+  select * into v_row from public.participants where bide_id = v_bide and user_id = v_alice;
+  perform pg_temp.check('a different flight starts over',
+    v_row.flight_status = 'pending' and v_row.flight_arrives_at is null and v_row.flight_to is null);
+  perform pg_temp.check('a different flight drops the ETA drawn from the old one',
+    v_row.eta_timestamp is null and v_row.baseline_eta is null);
+  perform pg_temp.check('the traveller''s own choices survive a new number',
+    v_row.flight_egress_mode = 'driving' and v_row.flight_egress_seconds = 1200);
+
+  perform pg_temp.become('33333333-3333-3333-3333-333333333333');
+  update public.participants set flight_number = 'DL1'
+   where bide_id = v_bide and user_id = v_alice;
+  get diagnostics v_updated = row_count;
+  perform pg_temp.check('nobody else can change a traveller''s flight', v_updated = 0);
+
+  perform pg_temp.become(v_alice);
+  update public.participants set mode = 'driving'
+   where bide_id = v_bide and user_id = v_alice;
+  select * into v_row from public.participants where bide_id = v_bide and user_id = v_alice;
+  perform pg_temp.check('leaving the flying mode deletes the flight',
+    v_row.flight_number is null and v_row.flight_date is null and v_row.flight_status is null
+    and v_row.flight_egress_mode is null and v_row.flight_egress_seconds is null
+    and not v_row.flight_checked_bag);
+
+  set session role postgres;
+  delete from public.bides where id = v_bide;
+end
+$$;
+
+-- Deleting finished bides
+do $$
+declare
+  v_alice constant uuid := '11111111-1111-1111-1111-111111111111';
+  v_denied boolean := false;
+  v_deleted integer;
+begin
+  set session role postgres;
+  insert into public.bides (id, destination_name, lat, lng, created_at, created_by, scheduled_for) values
+    ('eeeeeeee-0000-0000-0000-000000000001', 'Long over',        0, 0, now() - interval '3 days', v_alice, now() - interval '2 days'),
+    ('eeeeeeee-0000-0000-0000-000000000002', 'Still travelling', 0, 0, now() - interval '1 day',  v_alice, now() - interval '7 hours'),
+    ('eeeeeeee-0000-0000-0000-000000000003', 'Went quiet',       0, 0, now() - interval '3 days', v_alice, now() - interval '2 days'),
+    ('eeeeeeee-0000-0000-0000-000000000004', 'Just due',         0, 0, now() - interval '1 day',  v_alice, now() - interval '1 hour'),
+    ('eeeeeeee-0000-0000-0000-000000000005', 'Flight to come',   0, 0, now() - interval '3 days', v_alice, now() - interval '10 hours'),
+    ('eeeeeeee-0000-0000-0000-000000000006', 'Flight long gone', 0, 0, now() - interval '5 days', v_alice, now() - interval '3 days'),
+    ('eeeeeeee-0000-0000-0000-000000000007', 'Everyone there',   0, 0, now() - interval '1 day',  v_alice, now() - interval '7 hours'),
+    ('eeeeeeee-0000-0000-0000-000000000008', 'ASAP, recent',     0, 0, now() - interval '3 hours', v_alice, null);
+
+  insert into public.participants (bide_id, user_id, mode, status, left_at, updated_at, flight_number, flight_date) values
+    ('eeeeeeee-0000-0000-0000-000000000001', v_alice, 'driving', 'accepted', null, now() - interval '2 days', null, null),
+    ('eeeeeeee-0000-0000-0000-000000000002', v_alice, 'driving', 'accepted', now() - interval '8 hours', now() - interval '5 minutes', null, null),
+    ('eeeeeeee-0000-0000-0000-000000000003', v_alice, 'driving', 'accepted', now() - interval '2 days', now() - interval '30 hours', null, null),
+    ('eeeeeeee-0000-0000-0000-000000000004', v_alice, 'walking', 'accepted', null, now() - interval '1 day', null, null),
+    ('eeeeeeee-0000-0000-0000-000000000005', v_alice, 'flying',  'accepted', null, now() - interval '3 days', 'BA286', current_date),
+    ('eeeeeeee-0000-0000-0000-000000000006', v_alice, 'flying',  'accepted', null, now() - interval '3 days', 'BA286', current_date - 3),
+    ('eeeeeeee-0000-0000-0000-000000000007', v_alice, 'walking', 'arrived',  now() - interval '8 hours', now() - interval '5 minutes', null, null),
+    ('eeeeeeee-0000-0000-0000-000000000008', v_alice, 'walking', 'accepted', null, now() - interval '3 hours', null, null);
+
+  v_deleted := public.delete_finished_bides();
+  perform pg_temp.check('exactly the four finished bides are deleted', v_deleted = 4);
+
+  perform pg_temp.check('a bide nobody is travelling to is deleted',
+    not exists (select 1 from public.bides where id = 'eeeeeeee-0000-0000-0000-000000000001'));
+  perform pg_temp.check('a bide someone is still travelling to is kept',
+    exists (select 1 from public.bides where id = 'eeeeeeee-0000-0000-0000-000000000002'));
+  perform pg_temp.check('a traveller silent for a day no longer keeps it',
+    not exists (select 1 from public.bides where id = 'eeeeeeee-0000-0000-0000-000000000003'));
+  perform pg_temp.check('a bide within six hours of its time is kept',
+    exists (select 1 from public.bides where id = 'eeeeeeee-0000-0000-0000-000000000004'));
+  perform pg_temp.check('a flight still to come keeps its bide',
+    exists (select 1 from public.bides where id = 'eeeeeeee-0000-0000-0000-000000000005'));
+  perform pg_temp.check('a flight days in the past does not',
+    not exists (select 1 from public.bides where id = 'eeeeeeee-0000-0000-0000-000000000006'));
+  perform pg_temp.check('arriving is not travelling',
+    not exists (select 1 from public.bides where id = 'eeeeeeee-0000-0000-0000-000000000007'));
+  perform pg_temp.check('an ASAP bide counts from when it was made',
+    exists (select 1 from public.bides where id = 'eeeeeeee-0000-0000-0000-000000000008'));
+  perform pg_temp.check('participant rows go with their bide',
+    not exists (select 1 from public.participants where bide_id = 'eeeeeeee-0000-0000-0000-000000000006'));
+
+  perform pg_temp.become(v_alice);
+  begin
+    perform public.delete_finished_bides();
+  exception when insufficient_privilege then
+    v_denied := true;
+  end;
+  perform pg_temp.check('users cannot run the cleanup', v_denied);
+
+  set session role postgres;
+  delete from public.bides where id::text like 'eeeeeeee-%';
+end
+$$;
+
 set session role postgres;
 select 'ALL RLS TESTS PASSED' as result;

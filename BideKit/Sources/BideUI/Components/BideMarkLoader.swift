@@ -4,7 +4,10 @@ import SwiftUI
 ///
 /// Each loop the tail retracts into the anchor dot, gathering the other dots as
 /// it passes, the anchor swells as it absorbs them, and then the three dots
-/// spring back out in a staggered ripple before the mark rests in full.
+/// spring back out in a staggered ripple before the mark rests in full. The
+/// anchor alternates between the far-left and far-right dots, loop by loop;
+/// the switch happens while the mark rests in full, which looks the same
+/// from either end.
 /// With Reduce Motion on it shows the still mark gently fading in and out.
 public struct BideMarkLoader: View {
 
@@ -23,16 +26,21 @@ public struct BideMarkLoader: View {
 
     public var body: some View {
         TimelineView(.animation) { context in
-            let phase = context.date.timeIntervalSinceReferenceDate
-                .truncatingRemainder(dividingBy: Self.cycle) / Self.cycle
+            let elapsed = context.date.timeIntervalSinceReferenceDate
+            let phase = elapsed.truncatingRemainder(dividingBy: Self.cycle) / Self.cycle
+            let loop = Int((elapsed / Self.cycle).rounded(.down))
 
             Group {
                 if reduceMotion {
                     BideMark(.horizontal, dotDiameter: dotDiameter, color: color)
                         .opacity(0.55 + 0.45 * (0.5 + 0.5 * cos(phase * 2 * .pi)))
                 } else {
-                    BideMarkLoaderShape(frame: .init(phase: phase), dotDiameter: dotDiameter)
-                        .fill(color)
+                    BideMarkLoaderShape(
+                        frame: .init(phase: phase),
+                        dotDiameter: dotDiameter,
+                        anchorsRight: Self.anchorsRight(onLoop: loop)
+                    )
+                    .fill(color)
                 }
             }
             // Matches the resting horizontal mark, so swapping the loader for
@@ -41,6 +49,11 @@ public struct BideMarkLoader: View {
         }
         .accessibilityElement()
         .accessibilityLabel("Loading")
+    }
+
+    /// Even loops collapse into the far-left dot, odd loops into the far-right.
+    static func anchorsRight(onLoop loop: Int) -> Bool {
+        loop % 2 != 0
     }
 }
 
@@ -118,6 +131,8 @@ struct BideMarkLoaderShape: Shape {
 
     var frame: BideMarkLoaderFrame
     var dotDiameter: CGFloat
+    /// Collapses into the far-right dot instead of the far-left one.
+    var anchorsRight = false
 
     private var spacing: CGFloat { dotDiameter * 2 }
     /// Bar thickness scaled from the source SVG proportions, as in `BideMarkShape`.
@@ -144,7 +159,14 @@ struct BideMarkLoaderShape: Shape {
         }
         // Drawn last so it covers the bar's end and the dots gathered inside it.
         path.addPath(dot(at: anchor, scale: frame.anchorScale))
-        return path
+
+        guard anchorsRight else { return path }
+        // Mirrored about the mark's own centre, whose span is fixed by the dot
+        // spacing, so the far-left dot lands exactly on the far-right one.
+        let centreX = anchor.x + spacing * 1.5
+        return path.applying(
+            CGAffineTransform(translationX: 2 * centreX, y: 0).scaledBy(x: -1, y: 1)
+        )
     }
 
     private func dot(at centre: CGPoint, scale: Double) -> Path {

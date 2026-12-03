@@ -176,7 +176,7 @@ final class APIClientTests: XCTestCase {
             queryItems(of: request)["select"],
             "id,destination_name,lat,lng,scheduled_for,arrival_style,is_solo,created_at,created_by,"
                 + "participants(user_id,display_name,mode,eta_timestamp,baseline_eta,travel_seconds,"
-                + "left_at,status,updated_at)"
+                + "left_at,status,updated_at,\(Participant.flightColumns))"
         )
         XCTAssertEqual(request.value(forHTTPHeaderField: "apikey"), "anon-key")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer jwt-token")
@@ -528,6 +528,95 @@ final class APIClientTests: XCTestCase {
         XCTAssertNotNil(SupabaseConfiguration(projectURL: "https://abcdefgh.supabase.co", anonKey: "k"))
     }
 
+    // MARK: Flights
+
+    func testUpdateMyFlightSendsOnlyTheFlight() async throws {
+        let transport = StubTransport(json: #"[{"user_id":"11111111-1111-1111-1111-111111111111"}]"#)
+        let plan = FlightPlan(
+            number: try XCTUnwrap(FlightNumber("ua 123")),
+            day: FlightDay(year: 2026, month: 12, day: 4),
+            accessMode: .transit,
+            egressMode: nil,
+            checkedBag: true
+        )
+
+        try await makeClient(transport: transport).updateMyFlight(bideID: bideID, plan: plan)
+
+        let requests = await transport.received
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(request.httpMethod, "PATCH")
+        XCTAssertEqual(request.url?.path(), "/rest/v1/participants")
+        XCTAssertEqual(queryItems(of: request)["bide_id"], "eq.\(bideID.uuidString)")
+        XCTAssertEqual(queryItems(of: request)["user_id"], "eq.\(userID.uuidString)")
+
+        let sent = body(of: request)
+        XCTAssertEqual(sent["flight_number"] as? String, "UA123")
+        XCTAssertEqual(sent["flight_date"] as? String, "2026-12-04")
+        XCTAssertEqual(sent["flight_access_mode"] as? String, "transit")
+        XCTAssertTrue(sent["flight_egress_mode"] is NSNull, "no trip from the airport: destination is there")
+        XCTAssertEqual(sent["flight_checked_bag"] as? Bool, true)
+        XCTAssertEqual(Set(sent.keys), [
+            "flight_number", "flight_date", "flight_access_mode", "flight_egress_mode", "flight_checked_bag",
+        ])
+    }
+
+    func testFlightWritesToAForeignBideAreNotFound() async {
+        let client = makeClient(transport: StubTransport(json: "[]"))
+        await XCTAssertThrowsAPIError(.notFound) {
+            try await client.updateMyFlightEgress(bideID: self.bideID, seconds: 1_500)
+        }
+    }
+
+    func testRecordDepartureLeavesTheETAAlone() async throws {
+        let transport = StubTransport(json: #"[{"user_id":"11111111-1111-1111-1111-111111111111"}]"#)
+        let leftAt = Date(timeIntervalSince1970: 1_786_478_100)
+
+        try await makeClient(transport: transport).recordDeparture(bideID: bideID, leftAt: leftAt)
+
+        let requests = await transport.received
+        let sent = body(of: try XCTUnwrap(requests.first))
+        XCTAssertEqual(Set(sent.keys), ["left_at"])
+    }
+
+    func testAFlyingParticipantDecodesTheirFlight() async throws {
+        let json = """
+            [{"id":"AAAAAAAA-0000-0000-0000-000000000001","destination_name":"Pier 39",
+              "lat":37.8087,"lng":-122.4098,"created_at":"2026-12-03T10:00:00+00:00",
+              "created_by":"11111111-1111-1111-1111-111111111111",
+              "participants":[
+                {"user_id":"11111111-1111-1111-1111-111111111111","mode":"flying","status":"accepted",
+                 "eta_timestamp":"2026-12-04T09:30:00+00:00","updated_at":"2026-12-03T10:00:00+00:00",
+                 "flight_number":"UA123","flight_date":"2026-12-03","flight_access_mode":"driving",
+                 "flight_egress_mode":null,"flight_checked_bag":true,"flight_egress_seconds":2100,
+                 "flight_status":"airborne","flight_checked_at":"2026-12-03T10:00:00+00:00",
+                 "flight_from":"JFK","flight_from_name":"John F Kennedy Intl",
+                 "flight_to":"SFO","flight_to_name":"San Francisco Intl",
+                 "flight_departs_at":"2026-12-04T02:50:00+00:00",
+                 "flight_departs_scheduled_at":"2026-12-04T02:30:00+00:00",
+                 "flight_arrives_at":"2026-12-04T08:55:00+00:00",
+                 "flight_arrives_scheduled_at":"2026-12-04T08:45:00+00:00",
+                 "flight_terminal":"3","flight_gate":"F12","flight_baggage_claim":"4"},
+                {"user_id":"22222222-2222-2222-2222-222222222222","mode":"driving","status":"accepted",
+                 "updated_at":"2026-12-03T10:00:00+00:00","flight_number":null,"flight_date":null,
+                 "flight_status":null,"flight_checked_bag":false}]}]
+            """
+        let state = try await makeClient(transport: StubTransport(json: json)).fetchBideState(bideID: bideID)
+
+        let flight = try XCTUnwrap(state.participant(userID)?.flight)
+        XCTAssertEqual(flight.plan.number.displayName, "UA 123")
+        XCTAssertEqual(flight.plan.day, FlightDay(year: 2026, month: 12, day: 3))
+        XCTAssertEqual(flight.plan.accessMode, .driving)
+        XCTAssertNil(flight.plan.egressMode)
+        XCTAssertTrue(flight.plan.checkedBag)
+        XCTAssertEqual(flight.egressTime, 2_100)
+        XCTAssertEqual(flight.status, .airborne)
+        XCTAssertEqual(flight.progress?.to, "SFO")
+        XCTAssertEqual(flight.progress?.baggageClaim, "4")
+        XCTAssertEqual(flight.progress?.lateness, 10 * 60)
+
+        XCTAssertNil(state.participant(otherUserID)?.flight)
+    }
+
     // MARK: Travel mode
 
     func testTravelModeMatchesTheETAPolicy() {
@@ -537,13 +626,17 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(TravelMode.cycling.reanchorInterval, 10 * 60)
     }
 
-    func testOnlyRoutableModesAreSelectable() {
-        XCTAssertEqual(TravelMode.selectable, [.walking, .driving, .cycling, .transit])
-        for mode in [TravelMode.flying, .train] {
-            XCTAssertFalse(mode.isSelectable, "\(mode.rawValue) has no ETA source yet")
-        }
+    func testModesWithAnETASourceAreSelectable() {
+        XCTAssertEqual(TravelMode.selectable, [.walking, .driving, .cycling, .transit, .flying])
+        XCTAssertFalse(TravelMode.train.isSelectable, "train has no ETA source yet")
         XCTAssertEqual(TravelMode.displayOrder.count, 5)
         XCTAssertTrue(TravelMode.displayOrder.contains(.cycling))
+    }
+
+    func testOnlyGroundModesAreRoutedOnTheDevice() {
+        XCTAssertEqual(TravelMode.ground, [.walking, .driving, .cycling, .transit])
+        XCTAssertFalse(TravelMode.flying.isGround)
+        XCTAssertFalse(TravelMode.train.isGround)
     }
 
     func testOnlyRoutedModesTrackDeviation() {

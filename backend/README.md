@@ -29,10 +29,12 @@ run-tests.sh                         applies the migrations to a throwaway Postg
 replaced an `arrived` boolean, which could not tell "hasn't answered" from
 "said no" — the distinction the tile in a Messages thread is built around.
 `participants.mode` is constrained to `walking`, `driving`, `cycling`,
-`transit`: exactly the modes the ETA engine can answer for. Cycling is the one
+`transit`, `flying`: exactly the modes Bide can give an arrival for. Cycling is the one
 it does not *route* — MapKit has no cycling transport type, so BideKit asks for
 a walking route and models the ride from its distance. That stays entirely on
-the device; nothing about it reaches this schema.
+the device; nothing about it reaches this schema. `flying` is the exception
+that needs no route: the flight sets the arrival (see the privacy invariant
+below, and docs/flights.md).
 
 ### The privacy invariant
 
@@ -42,6 +44,27 @@ The only coordinates in the schema are `bides.lat` / `bides.lng`, which are the
 *destination* — a place both people already agreed on in a text thread, not a
 person. What a participant reports is `eta_timestamp`: an arrival timestamp,
 computed on-device by BideKit's ETA engine.
+
+**The one exception is a flight number.** Someone travelling by air may give
+theirs. A flight number and a date say where that person will be, so they, and
+the flight's public schedule (airports and times), are the only things the
+server holds about a person's whereabouts. They live on that person's
+`participants` row, so they are deleted when the row is: when they stop flying
+(a trigger clears every `flight_*` column), when they leave, when the bide is
+deleted, or when their account is. `backend/flights` looks the flight up and a
+trigger turns its gate arrival into `eta_timestamp`. Nothing stores the
+aircraft's position or the traveller's, so the column check below still holds.
+See docs/flights.md.
+
+### Finished bides are deleted
+
+`delete_finished_bides()` deletes every bide six hours past its scheduled time
+(or its creation, for an ASAP bide) that nobody is still on the way to: no one
+who has accepted has set off, or is flying, and been heard from in the last 24
+hours, and no one has a flight that has yet to arrive. `backend/push` runs it
+every ten minutes; the participant rows, flight numbers included, go with the
+bide. `BideState.isExpired` in BideKit applies the same rule, so the apps stop
+showing a bide when the server deletes it.
 
 This is asserted, not just documented. `tests/01_rls_tests.sql` fails the build
 if a column matching `lat|lng|coord|geo|location|position|heading|speed|accuracy|altitude`,

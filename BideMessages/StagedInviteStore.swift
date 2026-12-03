@@ -26,6 +26,9 @@ struct StagedInvite: Codable, Equatable {
     let mode: TravelMode
     let conversationKey: String
     let stagedAt: Date
+    /// The sender's flight, when they are flying. Absent from tiles staged
+    /// before flights existed.
+    var flight: FlightPlan?
 }
 
 /// Staged tiles, one per conversation: a second Send replaces the first in

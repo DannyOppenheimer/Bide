@@ -56,18 +56,33 @@ public enum BidePlanner {
     public static let sameJourneyTolerance: TimeInterval = 2 * 60
 
     /// - Parameters:
-    ///   - myTravelTime: Current on-device travel estimate, if available.
+    ///   - myTravelTime: Current on-device travel estimate, if available. For
+    ///     someone flying, the trip to the departure airport.
     ///   - hasDeparted: Local departure state, which may be newer than the server value.
+    ///   - flightIsInternational: Whether the local user's flight crosses a
+    ///     border, which sets how early to be at the airport.
     public static func plan(
         for state: BideState,
         me: UUID,
         myTravelTime: TimeInterval?,
         hasDeparted: Bool = false,
+        flightIsInternational: Bool = false,
         now: Date = Date()
     ) -> BidePlan {
         let mine = state.participant(me)
         let departed = hasDeparted || mine?.hasLeft == true
         let hasArrived = mine?.status == .arrived
+
+        if let mine, mine.mode == .flying {
+            return flyingPlan(
+                for: state,
+                mine: mine,
+                accessTravelTime: myTravelTime,
+                hasDeparted: departed,
+                international: flightIsInternational,
+                now: now
+            )
+        }
 
         // After departure the server ETA is fixed; before departure it moves with `now`.
         let myArrival: Date?
@@ -141,7 +156,8 @@ public enum BidePlanner {
             return plan(targetArrival: target, departure: departure)
         }
 
-        guard furthest.hasLeft else {
+        // A flight's arrival is as fixed as a departed traveller's.
+        guard furthest.hasFixedArrival else {
             // The local participant leads if their journey is as long, or close
             // enough to be the same one. Then everyone that close leaves at the
             // longest journey's time, together rather than a minute apart.
@@ -167,6 +183,43 @@ public enum BidePlanner {
         )
     }
 
+    /// The plan of someone flying. The flight fixes their arrival, so the only
+    /// departure to time is the one for the airport: early enough to be there
+    /// the recommended time before the flight, given the trip the phone measured.
+    private static func flyingPlan(
+        for state: BideState,
+        mine: Participant,
+        accessTravelTime: TimeInterval?,
+        hasDeparted: Bool,
+        international: Bool,
+        now: Date
+    ) -> BidePlan {
+        let flight = mine.flight
+        var leave: Date?
+        if let flight, case .toAirport = FlightLeg(flight), !hasDeparted,
+           let departure = flight.progress?.departsScheduledAt ?? flight.progress?.departsAt,
+           let accessTravelTime {
+            leave = FlightTimings.leaveForAirport(
+                departingAt: departure,
+                international: international,
+                travelTime: accessTravelTime
+            )
+        }
+        let isFlying: Bool
+        switch flight?.status {
+        case .departed?, .airborne?, .landed?, .arrived?: isFlying = true
+        default: isFlying = false
+        }
+        return BidePlan(
+            targetArrival: state.scheduledFor ?? mine.etaTimestamp,
+            departure: leave,
+            travelTime: mine.etaTimestamp.map { max(0, $0.timeIntervalSince(now)) },
+            arrival: mine.etaTimestamp,
+            hasDeparted: hasDeparted || isFlying,
+            hasArrived: mine.status == .arrived
+        )
+    }
+
     /// Builds a watcher headline about the traveller instead of the local user.
     public static func watcherHeadline(for state: BideState, now: Date = Date()) -> String {
         guard let traveller = state.travellers.first ?? state.roster.first else {
@@ -179,6 +232,17 @@ public enum BidePlanner {
         case .arrived: return "\(who) is there"
         case .declined, .watching, .invited: return "\(who) hasn't set off"
         case .accepted:
+            if let flight = traveller.flight {
+                switch flight.status {
+                case .cancelled: return "\(who)'s flight was cancelled"
+                case .diverted: return "\(who)'s flight was diverted"
+                case .departed, .airborne:
+                    if let eta = traveller.etaTimestamp { return "\(who) is in the air · there by \(BideFormat.time(eta))" }
+                    return "\(who) is in the air"
+                default:
+                    if let eta = traveller.etaTimestamp { return "\(who) arrives at \(BideFormat.time(eta))" }
+                }
+            }
             guard traveller.hasLeft else { return "\(who) hasn't left yet" }
             guard let arrival = traveller.arrival(now: now) else { return "\(who) is on the way" }
             return "\(who) arrives at \(BideFormat.time(arrival))"
@@ -195,6 +259,9 @@ public enum BidePlanner {
     ) -> String {
         if state.isComplete { return "Everyone's here" }
         if plan.hasArrived { return "You're here" }
+        if let mine = me.flatMap(state.participant), mine.mode == .flying, let flight = mine.flight {
+            return BideFormat.flightHeadline(flight, plan: plan, eta: mine.etaTimestamp, now: now)
+        }
         // Departure instructions are no longer relevant once travel begins.
         if plan.hasDeparted { return "On the way" }
 

@@ -23,8 +23,11 @@ docker run -d --name "$CONTAINER" \
   -v "$ROOT":/bide \
   "$IMAGE" >/dev/null
 
+# The image answers pg_isready during its first-start setup, then restarts
+# the server; wait for the setup to finish before asking.
 for _ in $(seq 1 60); do
-  docker exec "$CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break
+  docker logs "$CONTAINER" 2>&1 | grep -q "init process complete" \
+    && docker exec "$CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break
   sleep 1
 done
 docker exec "$CONTAINER" pg_isready -U postgres >/dev/null 2>&1 || {

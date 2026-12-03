@@ -36,6 +36,8 @@ final class BideStore {
     private let answers: LocalBideStore
     private let pending: PendingInviteStore
     private let sent: SentInviteStore
+    private let flightPlans: FlightPlanStore
+    private let airports: AirportLocator
 
     /// Local user identifier, set by ``start(userID:)``.
     private(set) var userID: UUID?
@@ -46,12 +48,23 @@ final class BideStore {
     private var readings: [UUID: ETAReading] = [:]
     /// First recorded departure time for each bide; never reset during a journey.
     private var departures: [UUID: Date] = [:]
+    /// Whether the local user's flight to each bide crosses a border, once
+    /// both airports have been found.
+    private var internationalFlights: [UUID: Bool] = [:]
+    /// What each bide's egress time was last worked out from, and when.
+    private var egressChecks: [UUID: (key: String, at: Date)] = [:]
+    /// Departure airports being looked up, so a lookup is not started twice.
+    private var findingAirports: Set<String> = []
 
     /// Immutable plan values used to detect edits that require tracking restart.
+    /// For someone flying, the destination is the leg's: the departure airport
+    /// before the flight, the bide's destination after it.
     private struct TrackingPlan: Equatable {
         let destination: Destination
         let scheduledFor: Date?
         let mode: TravelMode
+        /// `nil` when not flying.
+        var leg: FlightLeg?
     }
 
     private var trackedPlan: TrackingPlan?
@@ -64,7 +77,9 @@ final class BideStore {
         profile: BideProfileStore = BideProfileStore(),
         answers: LocalBideStore = LocalBideStore(defaults: .bideShared),
         pending: PendingInviteStore = PendingInviteStore(),
-        sent: SentInviteStore = SentInviteStore()
+        sent: SentInviteStore = SentInviteStore(),
+        flightPlans: FlightPlanStore = FlightPlanStore(),
+        airports: AirportLocator? = nil
     ) {
         self.api = api
         self.eta = eta
@@ -73,6 +88,8 @@ final class BideStore {
         self.answers = answers
         self.pending = pending
         self.sent = sent
+        self.flightPlans = flightPlans
+        self.airports = airports ?? .shared
     }
 
     // MARK: - Session
@@ -104,6 +121,8 @@ final class BideStore {
         baseline = [:]
         readings = [:]
         departures = [:]
+        internationalFlights = [:]
+        egressChecks = [:]
     }
 
     // MARK: - Reading
@@ -119,6 +138,7 @@ final class BideStore {
             bides = try await api.fetchMyBides().filter { !$0.isComplete && !$0.isExpired(now: now) }
             adoptRecordedDepartures()
             await restoreTravellers()
+            await syncFlights()
             errorMessage = nil
             reconcileTracking()
         } catch let error as APIError {
@@ -142,7 +162,18 @@ final class BideStore {
         // Prefer current local measurements and fall back to server state.
         let reading = readings[state.bideID]
         let mine = state.participant(userID)
-        let myTravelTime = reading?.travelTime ?? mine?.journey
+        let myTravelTime: TimeInterval?
+        if mine?.mode == .flying {
+            // Only the trip to the departure airport is timed against; the
+            // server's journey for a flight runs to the destination.
+            if let flight = mine?.flight, case .toAirport = FlightLeg(flight) {
+                myTravelTime = reading?.travelTime
+            } else {
+                myTravelTime = nil
+            }
+        } else {
+            myTravelTime = reading?.travelTime ?? mine?.journey
+        }
         let hasDeparted = reading?.hasDeparted == true || departures[state.bideID] != nil
 
         return BidePlanner.plan(
@@ -150,6 +181,7 @@ final class BideStore {
             me: userID,
             myTravelTime: myTravelTime,
             hasDeparted: hasDeparted,
+            flightIsInternational: internationalFlights[state.bideID] ?? false,
             now: now
         )
     }
@@ -169,7 +201,12 @@ final class BideStore {
         await withConflictCheck(for: invite, mode: draft.mode) { [weak self] in
             guard let self else { return }
             await perform {
-                let state = try await self.api.createBide(invite, mode: draft.mode, isSolo: isSolo)
+                var state = try await self.api.createBide(invite, mode: draft.mode, isSolo: isSolo)
+                if let flight = draft.flightPlan {
+                    self.flightPlans.save(flight, for: invite.bideID)
+                    try await self.api.updateMyFlight(bideID: invite.bideID, plan: flight)
+                    state = try await self.api.fetchBideState(bideID: invite.bideID)
+                }
                 try await self.nameMyselfIfNeeded()
                 self.merge(state)
                 self.reconcileTracking()
@@ -279,12 +316,14 @@ final class BideStore {
         return "Leave this Bide"
     }
 
-    /// Updates shared plan fields and the local participant's travel mode.
+    /// Updates shared plan fields and the local participant's travel mode,
+    /// and their flight when flying.
     func edit(
         _ bideID: UUID,
         destination: Destination,
         scheduledFor: Date?,
-        mode: TravelMode
+        mode: TravelMode,
+        flight: FlightPlan? = nil
     ) async {
         guard let existing = bides.first(where: { $0.bideID == bideID }) else { return }
         let me = userID.flatMap { existing.participant($0) }
@@ -305,6 +344,16 @@ final class BideStore {
                 // Update mode through the idempotent join path without clearing ETA fields.
                 state = try await self.api.joinBide(bideID: bideID, mode: mode, status: myStatus)
             }
+
+            if mode == .flying, let flight, flight != me?.flight?.plan {
+                self.flightPlans.save(flight, for: bideID)
+                try await self.api.updateMyFlight(bideID: bideID, plan: flight)
+                state = try await self.api.fetchBideState(bideID: bideID)
+            } else if mode != .flying {
+                // The server deletes the flight with the mode; so does this device.
+                self.flightPlans.forget(bideID)
+            }
+            self.egressChecks[bideID] = nil
 
             self.forgetJourney(for: bideID)
             self.merge(state)
@@ -409,6 +458,9 @@ final class BideStore {
         baseline[bideID] = nil
         readings[bideID] = nil
         departures[bideID] = nil
+        internationalFlights[bideID] = nil
+        egressChecks[bideID] = nil
+        flightPlans.forget(bideID)
         trackedBideIDs.remove(bideID)
         if trackedBideID == bideID {
             eta.stopTracking()
@@ -667,17 +719,17 @@ final class BideStore {
             return
         }
 
-        let group = travelling.filter { $0.destination.isSamePlace(as: anchor.destination) }
+        let mode = anchor.participant(userID)?.mode ?? .walking
+        // A flight's legs belong to its own bide: the trip to an airport is not
+        // a journey to anybody else's destination, so it is tracked alone.
+        let group = mode == .flying
+            ? [anchor]
+            : travelling.filter { $0.destination.isSamePlace(as: anchor.destination) }
         let groupIDs = Set(group.map(\.bideID))
         endActivities(except: groupIDs)
         trackedBideIDs = groupIDs
 
-        let mode = anchor.participant(userID)?.mode ?? .walking
-        let anchorPlan = TrackingPlan(
-            destination: anchor.destination,
-            scheduledFor: anchor.scheduledFor,
-            mode: mode
-        )
+        let anchorPlan = trackingPlan(for: anchor, mode: mode)
 
         // Refresh content without restarting when immutable plan values are unchanged.
         if anchor.bideID == trackedBideID, anchorPlan == trackedPlan {
@@ -698,17 +750,23 @@ final class BideStore {
         trackedBideID = anchor.bideID
         trackedPlan = anchorPlan
 
-        eta.startTracking(
-            to: anchor.destination,
-            mode: mode,
-            scheduledArrival: anchor.scheduledFor
-        ) { [weak self] result in
-            Task { @MainActor in
-                // Resolve the group at callback time so newly accepted companions
-                // can join the active route without restarting the engine.
-                guard let self else { return }
-                await self.publish(result, for: self.trackedBideIDs)
+        if anchorPlan.leg == nil || anchorPlan.leg?.groundMode != nil {
+            eta.startTracking(
+                to: anchorPlan.destination,
+                mode: anchorPlan.mode,
+                scheduledArrival: anchorPlan.scheduledFor
+            ) { [weak self] result in
+                Task { @MainActor in
+                    // Resolve the group at callback time so newly accepted companions
+                    // can join the active route without restarting the engine.
+                    guard let self else { return }
+                    await self.publish(result, for: self.trackedBideIDs)
+                }
             }
+        } else {
+            // In the air, or nothing to route yet: the flight sets the arrival,
+            // and refreshes and pushes bring its changes.
+            eta.stopTracking()
         }
 
         // Newest first: if the system refuses a request for capacity, the most
@@ -716,6 +774,134 @@ final class BideStore {
         for state in group.sorted(by: { $0.createdAt > $1.createdAt }) {
             activities.start(state: state, plan: plan(for: state), me: userID)
         }
+    }
+
+    /// What the engine tracks for the anchor bide. For someone flying it is
+    /// one leg of the trip: to the departure airport, nothing while in the
+    /// air, then from the arrival airport to the destination.
+    private func trackingPlan(for anchor: BideState, mode: TravelMode) -> TrackingPlan {
+        guard mode == .flying else {
+            return TrackingPlan(destination: anchor.destination, scheduledFor: anchor.scheduledFor, mode: mode)
+        }
+        let flight = userID.flatMap { anchor.participant($0)?.flight }
+        let leg = flight.map(FlightLeg.init) ?? .none
+        let untracked = TrackingPlan(destination: anchor.destination, scheduledFor: nil, mode: .flying, leg: .none)
+
+        switch leg {
+        case .toAirport(let access):
+            guard
+                let progress = flight?.progress,
+                let code = progress.from,
+                let airport = departureAirport(code: code, name: progress.fromName)
+            else { return untracked }
+            // Departure detection arms near the time to leave for the airport.
+            let lead = internationalFlights[anchor.bideID] == true
+                ? FlightTimings.internationalLead
+                : FlightTimings.domesticLead
+            let beThere = (progress.departsScheduledAt ?? progress.departsAt)?.addingTimeInterval(-lead)
+            return TrackingPlan(destination: airport.place, scheduledFor: beThere, mode: access, leg: leg)
+        case .fromAirport(let egress):
+            return TrackingPlan(destination: anchor.destination, scheduledFor: nil, mode: egress, leg: leg)
+        case .inFlight, .none:
+            return TrackingPlan(destination: anchor.destination, scheduledFor: nil, mode: .flying, leg: leg)
+        }
+    }
+
+    /// The departure airport if MapKit has found it; otherwise starts looking
+    /// and tracks again once it has.
+    private func departureAirport(code: String, name: String?) -> Airport? {
+        if let airport = airports.cached(code: code) { return airport }
+        guard findingAirports.insert(code).inserted else { return nil }
+        Task { [weak self] in
+            guard let self else { return }
+            let found = await self.airports.airport(code: code, name: name)
+            self.findingAirports.remove(code)
+            if found != nil { self.reconcileTracking() }
+        }
+        return nil
+    }
+
+    // MARK: - Flights
+
+    /// Brings the server up to date with this device's flights: one entered
+    /// in Messages that the extension could not send, and the time from the
+    /// arrival gate to the destination, which only the phone can work out.
+    private func syncFlights() async {
+        guard let userID else { return }
+        for state in bides {
+            guard let mine = state.participant(userID), mine.mode == .flying, mine.status.isTravelling else {
+                continue
+            }
+            if let stored = flightPlans.plan(for: state.bideID), stored != mine.flight?.plan {
+                await perform {
+                    try await self.api.updateMyFlight(bideID: state.bideID, plan: stored)
+                    let updated = try await self.api.fetchBideState(bideID: state.bideID)
+                    self.merge(updated)
+                }
+                continue
+            }
+            if let flight = mine.flight {
+                await updateEgress(for: state, flight: flight)
+            }
+        }
+    }
+
+    /// Works out how long the local user takes from the arrival gate to the
+    /// destination and records it, so the server can add it to the flight's
+    /// arrival. From the arrival airport, never from where the user is.
+    private func updateEgress(for state: BideState, flight: ParticipantFlight) async {
+        guard let progress = flight.progress, let code = progress.to else { return }
+        switch flight.status {
+        case .scheduled, .departed, .airborne, .landed: break
+        // After the gate the phone times the real trip instead.
+        default: return
+        }
+
+        // Worked out again when anything it depends on changes, and every 15
+        // minutes over the last two hours, as traffic changes.
+        let key = [code, flight.plan.egressMode?.rawValue ?? "-", "\(flight.plan.checkedBag)", "\(state.lat),\(state.lng)"]
+            .joined(separator: "|")
+        let now = Date()
+        let landingSoon = progress.arrivesAt.map { $0.timeIntervalSince(now) < 2 * 60 * 60 } ?? false
+        if let last = egressChecks[state.bideID], last.key == key, flight.egressTime != nil,
+           !landingSoon || now.timeIntervalSince(last.at) < 15 * 60 {
+            return
+        }
+
+        guard let arrival = await airports.airport(code: code, name: progress.toName) else { return }
+        let international = await isInternational(state.bideID, flight: flight, arrival: arrival)
+
+        var trip: TimeInterval?
+        if let mode = flight.plan.egressMode {
+            // Without a route, keep the server's allowance rather than understate it.
+            guard let reading = try? await eta.estimate(from: arrival.place, to: state.destination, mode: mode) else {
+                return
+            }
+            trip = reading.travelTime
+        }
+        let seconds = FlightTimings.egress(checkedBag: flight.plan.checkedBag, international: international, trip: trip)
+        egressChecks[state.bideID] = (key, now)
+        if let current = flight.egressTime, abs(current - seconds) < 60 { return }
+
+        do {
+            try await api.updateMyFlightEgress(bideID: state.bideID, seconds: seconds)
+        } catch {
+            BideLog.notice("flights", "Egress update failed", ["error": error.logSummary])
+        }
+    }
+
+    /// Whether a flight crosses a border, from the countries MapKit gives its
+    /// airports. Domestic until both are known.
+    private func isInternational(_ bideID: UUID, flight: ParticipantFlight, arrival: Airport) async -> Bool {
+        if let known = internationalFlights[bideID] { return known }
+        guard
+            let code = flight.progress?.from,
+            let departure = await airports.airport(code: code, name: flight.progress?.fromName),
+            let from = departure.countryCode,
+            let to = arrival.countryCode
+        else { return false }
+        internationalFlights[bideID] = from != to
+        return from != to
     }
 
     /// Ends Live Activities for bides that are no longer in the group, including
@@ -735,6 +921,11 @@ final class BideStore {
         }
 
         for bideID in bideIDs {
+            if let mine = myRow(in: bideID), mine.mode == .flying {
+                await publishFlying(reading, bideID: bideID, mine: mine)
+                continue
+            }
+
             readings[bideID] = reading
 
             // Record departure once and preserve that timestamp across later readings.
@@ -776,6 +967,58 @@ final class BideStore {
         }
 
         await refresh()
+    }
+
+    private func myRow(in bideID: UUID) -> Participant? {
+        userID.flatMap { me in bides.first { $0.bideID == bideID }?.participant(me) }
+    }
+
+    /// Publishes a reading for someone flying. Before the flight it is the trip
+    /// to the airport, whose ETA is not the bide's: only setting off is
+    /// recorded. After landing it is the trip to the destination, which starts
+    /// once the exit allowance has run from the gate arrival.
+    private func publishFlying(_ reading: ETAReading, bideID: UUID, mine: Participant) async {
+        guard let flight = mine.flight else { return }
+        readings[bideID] = reading
+
+        let newlyDeparted = reading.hasDeparted && departures[bideID] == nil
+        if newlyDeparted { departures[bideID] = reading.anchoredAt }
+
+        do {
+            switch FlightLeg(flight) {
+            case .toAirport:
+                if newlyDeparted {
+                    try await api.recordDeparture(bideID: bideID, leftAt: reading.anchoredAt)
+                }
+            case .fromAirport:
+                let exit = FlightTimings.exit(
+                    checkedBag: flight.plan.checkedBag,
+                    international: internationalFlights[bideID] ?? false
+                )
+                let arrival = FlightTimings.arrival(
+                    gateArrival: flight.progress?.arrivesAt ?? reading.anchoredAt,
+                    exit: exit,
+                    tripFromHere: reading.travelTime,
+                    now: reading.anchoredAt
+                )
+                _ = try await api.updateMyETA(
+                    bideID: bideID,
+                    arrivingAt: arrival,
+                    // Delays stay measured against the flight's schedule.
+                    baselineETA: mine.baselineETA ?? arrival,
+                    travelTime: max(0, arrival.timeIntervalSince(reading.anchoredAt)),
+                    leftAt: departures[bideID],
+                    mode: .flying,
+                    status: reading.hasArrived ? .arrived : .accepted
+                )
+            case .inFlight, .none:
+                break
+            }
+        } catch let error as APIError {
+            if !error.isCancellation { errorMessage = error.errorDescription }
+        } catch {
+            errorMessage = "Couldn't publish your ETA."
+        }
     }
 
     /// Restores recorded departure times and their baselines so relaunch does
